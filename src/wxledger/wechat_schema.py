@@ -50,7 +50,8 @@ _REQUIRED = {
 _MESSAGE_COLUMNS = {"local_id", "local_type", "create_time", "real_sender_id", "message_content"}
 _PARTIAL_REASON = (
     "partial：仅公开字段候选；未验证真实账户；未读数未知，记为None；"
-    "不解码媒体、compress_content；SendInfo仅校验字段，不推断收发方向；"
+    "不解码媒体正文；compress_content 按 BLOB=zstd / TEXT=UTF-8 解码，"
+    "两份正文不同时保留 message_content 只计数；SendInfo仅校验字段，不推断收发方向；"
     "链接元数据不证明公众号身份，正文为None"
 )
 
@@ -262,6 +263,19 @@ def _decode(content: object, compression: object, budget: _Budget) -> str:
     return budget.text(_text(content))
 
 
+def _decode_compressed_text(value: object, budget: _Budget) -> str:
+    """解码 compress_content / CompressContent 这类"长文本另一份"。
+
+    该列没有 WCDB 编码标记：BLOB 按 zstd（与 ct=4 同一套有界解码和 UTF-8 校验），
+    TEXT 直接接受。类型不对就硬拒绝，不猜测其它压缩格式。
+    """
+    if isinstance(value, bytes):
+        return _decode(value, 4, budget)
+    if isinstance(value, str):
+        return budget.text(_text(value))
+    raise SchemaError("压缩正文字段不是受支持的BLOB或文本")
+
+
 def split_message_type(raw_type: int) -> tuple[int, int]:
     """公开结构中的local_type低32位基本类型、高32位子类型。"""
     return raw_type & 0xFFFFFFFF, (raw_type >> 32) & 0xFFFFFFFF
@@ -393,6 +407,7 @@ def parse_wechat_database(
                 budget.record()
                 sessions.append(Session(_stable(source_path, "SessionTable", username), account_id, generation, f"{source_path}:SessionTable", username, _integer(timestamp), None))
         compressed_rows_total = 0
+        divergent_rows_total = 0
         skipped_articles_total = 0
         unmapped_sender_total = 0
         for table in inspection.tables:
@@ -402,24 +417,19 @@ def parse_wechat_database(
                 raise SchemaError("Msg_表无法通过Name2Id的用户名MD5映射会话")
             username = table_users[table]
             compressed_rows = 0
+            divergent_rows = 0
             skipped_articles = 0
             unmapped_sender_rows = 0
             columns = {row[1] for row in connection.execute(f"PRAGMA table_info({_identifier(table)})")}
             compression = '"WCDB_CT_message_content"' if "WCDB_CT_message_content" in columns else "NULL"
             compressed = '"compress_content"' if "compress_content" in columns else "NULL"
             seen_ids = set()
-            compressed_rows = 0
             query = f"SELECT local_id,local_type,create_time,real_sender_id,message_content,{compression},{compressed} FROM {_identifier(table)} ORDER BY create_time,local_id"
             for local_id, raw_type, timestamp, sender, content, encoding, other_content in connection.execute(query):
                 local_id = _integer(local_id)
                 if local_id in seen_ids:
                     raise SchemaError("同一消息表local_id重复")
                 seen_ids.add(local_id)
-                if other_content not in (None, "", b""):
-                    # 长文本会被放进 compress_content。未审计其编码，不猜、不解压，
-                    # 只计数并由 notes 如实上报，避免整库因一条长消息被判死。
-                    compressed_rows += 1
-                    continue
                 sender_name = names.get(_integer(sender))
                 if sender_name is None:
                     # Name2Id 缺该 rowid（已注销/空用户名占位）时无法还原发送者，
@@ -427,6 +437,18 @@ def parse_wechat_database(
                     unmapped_sender_rows += 1
                     sender_name = ""
                 text = _decode(content, encoding, budget)
+                if other_content not in (None, "", b""):
+                    # compress_content 是长文本的另一份（通常是更完整的一版）。实测 4.x 三张
+                    # 消息库 23.7 万行该列全为空；一旦非空就按 BLOB=zstd / TEXT=UTF-8 解码。
+                    # 旧实现在这里直接 continue 整条丢弃，属于会静默丢消息的缺陷。
+                    alternate = _decode_compressed_text(other_content, budget)
+                    if not text:
+                        text = alternate
+                        compressed_rows += 1
+                    elif alternate != text:
+                        # 两份正文都非空且不同：保留 message_content，只计数上报，
+                        # 不替用户判断哪一份"更对"，也不覆盖既有语义。
+                        divergent_rows += 1
                 base_type, _subtype = split_message_type(_integer(raw_type))
                 budget.record()
                 messages.append(Message(_stable(source_path, table, str(local_id)), account_id, generation, f"{source_path}:{table}", username, sender_name, _integer(timestamp), text))
@@ -440,6 +462,7 @@ def parse_wechat_database(
                         budget.record()
                         articles.append(Article(_stable(source_path, table, f"{local_id}:article:{index}"), account_id, generation, f"{source_path}:{table}", budget.text(title), display.get(username, username), published, budget.text(url), None))
             compressed_rows_total += compressed_rows
+            divergent_rows_total += divergent_rows
             skipped_articles_total += skipped_articles
             unmapped_sender_total += unmapped_sender_rows
         unaudited_tables = [name for name in inspection.tables
@@ -448,7 +471,9 @@ def parse_wechat_database(
         if empty_name_rows:
             notes.append(f"empty_name2id_rows={empty_name_rows}")
         if compressed_rows_total:
-            notes.append(f"compressed_rows_not_decoded={compressed_rows_total}")
+            notes.append(f"compressed_rows_decoded={compressed_rows_total}")
+        if divergent_rows_total:
+            notes.append(f"compressed_content_differs_from_plain={divergent_rows_total}")
         if skipped_articles_total:
             notes.append(f"type49_rows_without_article={skipped_articles_total}")
         if unmapped_sender_total:

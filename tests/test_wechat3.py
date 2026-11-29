@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import os
 import sqlite3
 import tempfile
@@ -264,20 +265,46 @@ class WeChat3ProfileTests(unittest.TestCase):
         self.assertEqual(item["status"], "partial")
         self.assertIn("ignored_tables=1", item["reason"])
 
-    def test_compressed_rows_are_skipped_with_an_explicit_note(self) -> None:
+    def test_compressed_rows_are_decoded_into_content(self) -> None:
+        """StrContent 为空、长正文只在 CompressContent 里：解码后入库，不再跳过整行。"""
+        try:
+            zstd = importlib.import_module("zstandard")
+        except ImportError:
+            self.skipTest("可选zstandard未安装；缺依赖分支由 4.x 适配器用例覆盖")
         path, _ = self.build_encrypted()
         connection = sqlcipher3.connect(str(path))
         connection.execute(f'PRAGMA key = "x\'{RAW_KEY.hex()}\'"')
         apply_3x_pragmas(connection)
         insert_rows(connection, [
             (1, 1, 1, 0, 1_700_000_000, "wxid_friend", "plain", None),
-            (2, 1, 1, 0, 1_700_000_030, "wxid_friend", "", b"\x28\xb5\x2f\xfd-synthetic-zstd"),
+            (2, 1, 1, 0, 1_700_000_030, "wxid_friend", "",
+             zstd.ZstdCompressor().compress(f"长正文 {MARKER}".encode("utf-8"))),
         ])
         connection.close()
         self.import_key("MSG0.db")
         result = self.service().refresh()
         item = self.coverage_items(result)["MSG0.db"]
-        self.assertEqual(item["notes"], ["compressed_rows_skipped=1"])
+        self.assertEqual(item["notes"], ["compressed_rows_decoded=1"])
+        self.assertEqual(result["coverage"]["records"]["messages"], 2)
+
+    def test_compressed_row_with_plain_text_keeps_plain_and_counts_divergence(self) -> None:
+        try:
+            zstd = importlib.import_module("zstandard")
+        except ImportError:
+            self.skipTest("可选zstandard未安装")
+        path, _ = self.build_encrypted()
+        connection = sqlcipher3.connect(str(path))
+        connection.execute(f'PRAGMA key = "x\'{RAW_KEY.hex()}\'"')
+        apply_3x_pragmas(connection)
+        insert_rows(connection, [
+            (1, 1, 1, 0, 1_700_000_000, "wxid_friend", "短版",
+             zstd.ZstdCompressor().compress("更长的版本".encode("utf-8"))),
+        ])
+        connection.close()
+        self.import_key("MSG0.db")
+        result = self.service().refresh()
+        item = self.coverage_items(result)["MSG0.db"]
+        self.assertEqual(item["notes"], ["compressed_content_differs_from_plain=1"])
         self.assertEqual(result["coverage"]["records"]["messages"], 1)
 
     def test_type49_appmsg_is_extracted_and_non_appmsg_does_not_abort(self) -> None:

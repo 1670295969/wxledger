@@ -26,7 +26,7 @@ def message_table(username: str) -> str:
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
 
 
-def make_message_db(path: Path, *, username: str = "synthetic-reader", content: object = "人工合成正文", kind: int = 1, encoding: int | None = None, sender: int = 17, with_compress: bool = False) -> str:
+def make_message_db(path: Path, *, username: str = "synthetic-reader", content: object = "人工合成正文", kind: int = 1, encoding: int | None = None, sender: int = 17, compress: object = None, compress_type: str = "BLOB") -> str:
     table = message_table(username)
     connection = sqlite3.connect(path)
     try:
@@ -34,13 +34,13 @@ def make_message_db(path: Path, *, username: str = "synthetic-reader", content: 
         # id刻意不同于rowid，以防适配器误把显式id当成Name2Id身份。
         connection.execute("INSERT INTO Name2Id(rowid,id,user_name) VALUES(17,999,?)", (username,))
         columns = ", WCDB_CT_message_content INTEGER" if encoding is not None else ""
-        columns += ", compress_content BLOB" if with_compress else ""
+        columns += f", compress_content {compress_type}" if compress is not None else ""
         connection.execute(f'CREATE TABLE "{table}" (local_id INTEGER,local_type INTEGER,create_time INTEGER,real_sender_id INTEGER,message_content BLOB{columns})')
         values = [1, kind, 1_700_000_000, sender, content]
         if encoding is not None:
             values.append(encoding)
-        if with_compress:
-            values.append(b"compressed-unsupported")
+        if compress is not None:
+            values.append(compress)
         placeholders = ",".join("?" for _ in values)
         connection.execute(f'INSERT INTO "{table}" VALUES ({placeholders})', values)
         connection.commit()
@@ -259,12 +259,40 @@ class WeChatSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(SchemaError, "zstd正文解压失败"):
             self.parse()
 
-    def test_nonempty_compress_content_skipped_and_counted(self):
-        """compress_content 的编码未审计：不解压、不猜，只计数上报。"""
-        make_message_db(self.path, with_compress=True)
+    def test_compress_content_zstd_fills_empty_plain_text(self):
+        """长正文只在 compress_content 里时按 zstd 解码补进正文，不再整条丢消息。"""
+        zstd = self.zstd()
+        make_message_db(self.path, content="", compress=zstd.ZstdCompressor().compress("长正文".encode("utf-8")))
         parsed = self.parse()
-        self.assertEqual(parsed.messages, ())
-        self.assertIn("compressed_rows_not_decoded=1", parsed.notes)
+        self.assertEqual(len(parsed.messages), 1)
+        self.assertEqual(parsed.messages[0].content, "长正文")
+        self.assertIn("compressed_rows_decoded=1", parsed.notes)
+
+    def test_compress_content_text_column_is_accepted(self):
+        make_message_db(self.path, content="", compress="纯文本长正文", compress_type="TEXT")
+        parsed = self.parse()
+        self.assertEqual(parsed.messages[0].content, "纯文本长正文")
+        self.assertIn("compressed_rows_decoded=1", parsed.notes)
+
+    def test_compress_content_divergence_keeps_plain_and_counts(self):
+        """两份正文都非空且不同：保留 message_content，只计数，不替用户改判。"""
+        zstd = self.zstd()
+        make_message_db(self.path, content="短版", compress=zstd.ZstdCompressor().compress("更长的版本".encode("utf-8")))
+        parsed = self.parse()
+        self.assertEqual(parsed.messages[0].content, "短版")
+        self.assertIn("compressed_content_differs_from_plain=1", parsed.notes)
+        self.assertNotIn("compressed_rows_decoded=1", parsed.notes)
+
+    def test_compress_content_bad_zstd_is_explicit_failure(self):
+        self.zstd()
+        make_message_db(self.path, content="", compress=b"not-a-zstd-stream")
+        with self.assertRaisesRegex(SchemaError, "zstd正文解压失败"):
+            self.parse()
+
+    def test_compress_content_unsupported_type_rejected(self):
+        make_message_db(self.path, content="", compress=123, compress_type="INTEGER")
+        with self.assertRaisesRegex(SchemaError, "压缩正文字段"):
+            self.parse()
 
     def test_dtd_and_entity_rejected(self):
         make_message_db(self.path, content='<!DOCTYPE msg [<!ENTITY x SYSTEM "file:///synthetic-secret">]><msg><appmsg><title>&x;</title></appmsg></msg>', kind=49)

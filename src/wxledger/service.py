@@ -171,6 +171,12 @@ class WxLocalService:
                 "公开结构候选；微信4.x 消息与收藏已在一台 Linux 真实账户上核验，"
                 "Windows/macOS 与其他账号未验证；解析成功仍标 partial"),
             "source_layouts": {"wechat4": "<root>/<account>/db_storage/*.db", "wechat3": "<root>/<account>/Msg/*.db"},
+            "message_text_compression": {
+                "wechat4": "WCDB_CT_message_content=4 与 compress_content 均按 zstd 有界解码；"
+                           "compress_content 实测在真实库 23.7 万行全为空，非空时按 BLOB=zstd / TEXT=UTF-8 解码",
+                "wechat3": "CompressContent 按 BLOB=zstd / TEXT=UTF-8 有界解码；仅合成库验证，未在真实 3.x 账号验证",
+                "divergence_policy": "两份正文都非空且不同时保留主字段，只把差异计数写入 notes",
+            },
             "article_network_fetch": "disabled",
         }
 

@@ -1,4 +1,4 @@
-# WxLedger 0.5.0
+# WxLedger 0.5.1
 
 本人授权下的微信本地数据读取与导出工具，共用 Python service、JSON CLI 和 MCP stdio。**只读**：源库连接一律 `mode=ro` + `PRAGMA query_only=ON`，不发消息、不写回源库。仅处理本人或明确授权的数据；自动密钥捕获只在 Linux 下由显式命令触发，只读**可确认为微信**的运行中进程内存（不 attach、不写、不暂停），其他平台与任意 pid 一律拒绝；不读取或修改 Agent 配置、不联网获取文章。
 
@@ -12,7 +12,7 @@
 | Windows / macOS | 捕获与私有状态后端**未实现** |
 | 跨平台、其他微信版本 | 未验收 |
 
-未实现的读取能力：`CompressContent` 解压、媒体/文件正文、`BytesExtra`、`live` 源（一律拒绝）。
+长正文：`compress_content`（4.x）与 `CompressContent`（3.x）按 BLOB=zstd / TEXT=UTF-8 解码后入库；两份正文都非空且不同时保留主字段、只计数上报。未实现的读取能力：媒体/文件正文、`BytesExtra` 解析、`live` 源（一律拒绝）。
 
 ## 安全存储
 

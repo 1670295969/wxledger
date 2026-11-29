@@ -13,8 +13,9 @@
 本适配器的取舍：
 - 只读 ``MSG`` / ``Contact`` / ``Session`` / ``Name2ID`` 四张表；其它表（FTS、媒体索引等）
   一律不读，只在 reason 中列出被忽略的表数量，绝不给未审计的表猜语义；
-- ``StrContent`` 只按 UTF-8 文本接受，不解压 ``CompressContent``；被跳过的行数写入 notes，
-  不做静默丢弃；
+- ``StrContent`` 只按 UTF-8 文本接受；``CompressContent`` 非空时按 BLOB=zstd /
+  TEXT=UTF-8 有界解码后补进正文，两份不同则保留 ``StrContent`` 并把差异计数写入 notes，
+  不静默丢弃行；``BytesExtra`` 仍未解析；
 - 每条消息的会话取 ``StrTalker``（缺失时回退 ``TalkerId``→``Name2ID``），发送者按
   ``IsSender`` 与本机账号判断，群聊再尝试 ``wxid:\\n`` 前缀；无法判定时不猜；
 - 结果始终标记 partial：字段含义来自公开文档，未在真实账号上验证。
@@ -43,7 +44,8 @@ _NAME2ID_COLUMNS = ("usename", "user_name", "UserName", "username")
 _READ_TABLES = ("MSG", "Contact", "Session")
 _BASE_REASON = (
     "partial：微信3.x公开字段候选；未验证真实账户；未读数按Session.nUnReadCount或None；"
-    "不解压CompressContent、不解析BytesExtra、不读媒体正文；仅接受UTF-8正文"
+    "CompressContent 按 BLOB=zstd / TEXT=UTF-8 解码，两份正文不同时保留 StrContent 只计数；"
+    "不解析BytesExtra、不读媒体正文；仅接受UTF-8正文"
 )
 
 
@@ -207,7 +209,7 @@ def parse_wechat3_database(
         messages: list[Message] = []
         articles: list[Article] = []
         last_seen: dict[str, int] = {}
-        compressed = unresolved = non_appmsg = 0
+        compressed = unresolved = non_appmsg = divergent = 0
         extra_columns = []
         if "CompressContent" in columns["MSG"]:
             extra_columns.append("CompressContent")
@@ -222,9 +224,16 @@ def parse_wechat3_database(
         for local_id, raw_type, timestamp, is_sender, talker, content, compress, talker_id in connection.execute(query):
             local_id = wx4._integer(local_id)
             text = budget.text(wx4._text(content, optional=True))
-            if compress not in (None, "", b"") and not text:
-                compressed += 1
-                continue
+            if compress not in (None, "", b""):
+                # 3.x 把长正文放进 CompressContent、StrContent 留空。旧实现直接跳过整行，
+                # 等于丢掉长消息；这里按 BLOB=zstd / TEXT=UTF-8 有界解码后使用。
+                alternate = wx4._decode_compressed_text(compress, budget)
+                if not text:
+                    text = alternate
+                    compressed += 1
+                elif alternate != text:
+                    # 两份都非空且不同：保留 StrContent，只计数，不替用户判断。
+                    divergent += 1
             conversation = budget.text(wx4._text(talker, optional=True)) if talker is not None else ""
             if not conversation and talker_id is not None:
                 conversation = name_map.get(wx4._integer(talker_id), "")
@@ -291,7 +300,9 @@ def parse_wechat3_database(
             )
 
         if compressed:
-            notes.append(f"compressed_rows_skipped={compressed}")
+            notes.append(f"compressed_rows_decoded={compressed}")
+        if divergent:
+            notes.append(f"compressed_content_differs_from_plain={divergent}")
         if unresolved:
             notes.append(f"unresolved_conversation_rows={unresolved}")
         if non_appmsg:
