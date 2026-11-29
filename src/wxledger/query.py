@@ -33,6 +33,25 @@ def _connect(index_path: Path) -> sqlite3.Connection:
     return connection
 
 
+META_SHARD = "meta"
+FULL_SHARD = "index"
+
+
+def _shard_path(generation_path: Path, shard: str) -> Path:
+    """选分片文件。
+
+    `meta` 分片是小库（只含元数据与消息窄投影），缺失时回退全量索引以兼容旧代；
+    文件存在但损坏则直接报错，绝不静默降级到全量（否则会掩盖篡改并顶爆内存）。
+    """
+    if shard == META_SHARD:
+        candidate = generation_path / "meta.sqlite.enc"
+        if candidate.is_file():
+            return candidate
+    elif shard != FULL_SHARD:
+        raise ValueError("未知索引分片")
+    return generation_path / "index.sqlite.enc"
+
+
 def _filters_hash(filters: dict[str, Any]) -> str:
     value = json.dumps(filters, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -142,6 +161,7 @@ def _page(
     transform,
     max_page_bytes: int = MAX_PAGE_BYTES,
     descending: bool = False,
+    shard: str = META_SHARD,
 ) -> Page:
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError("limit 必须是正整数")
@@ -152,7 +172,7 @@ def _page(
         sql, cursor_params = _apply_cursor(sql, kind, cursor_value["key"], descending)
         params.extend(cursor_params)
     params.append(limit + 1)
-    connection = _connect(path / "index.sqlite.enc")
+    connection = _connect(_shard_path(path, shard))
     try:
         rows = connection.execute(sql, params).fetchall()
     finally:
@@ -275,6 +295,7 @@ def get_messages(
         lambda row: dict(row),
         max_page_bytes,
         descending=descending,
+        shard=FULL_SHARD,
     )
 
 
@@ -323,6 +344,7 @@ def search_messages(
         lambda row: dict(row),
         max_page_bytes,
         descending=descending,
+        shard=FULL_SHARD,
     )
 
 
@@ -476,12 +498,15 @@ def summarize(
         raise BudgetError("统计响应预算无效")
     start, end = timewindow.parse_window(since, until)
     generation, path, manifest = current_generation(store_dir, account_id)
-    connection = _connect(path / "index.sqlite.enc")
+    meta_path = _shard_path(path, META_SHARD)
+    # 元数据分片只保留消息的时间/会话/发送者窄表；旧代没有该分片时退回全量表名。
+    message_table = "message_index" if meta_path.name == "meta.sqlite.enc" else "messages"
+    connection = _connect(meta_path)
     try:
         message_clauses, message_params = timewindow.conditions("timestamp", start, end)
         message_where = (" WHERE " + " AND ".join(message_clauses)) if message_clauses else ""
         messages = connection.execute(
-            "SELECT count(*), count(DISTINCT conversation_id), count(DISTINCT sender_id) FROM messages"
+            f"SELECT count(*), count(DISTINCT conversation_id), count(DISTINCT sender_id) FROM {message_table}"
             + message_where, message_params
         ).fetchone()
         article_clauses, article_params = timewindow.conditions("published_at", start, end)
@@ -507,7 +532,7 @@ def summarize(
             "SELECT count(*), count(DISTINCT kind) FROM favorites" + favorite_where, favorite_params
         ).fetchone()
         totals = connection.execute(
-            "SELECT (SELECT count(*) FROM messages),"
+            f"SELECT (SELECT count(*) FROM {message_table}),"
             " (SELECT count(*) FROM articles WHERE account_name LIKE 'gh_%'),"
             " (SELECT count(*) FROM sessions),"
             " (SELECT count(*) FROM favorites)"
@@ -547,7 +572,7 @@ def get_article(store_dir: Path, account_id: str, stable_id: str, *,
             or type(max_content_bytes) is not int or not 1 <= max_content_bytes <= MAX_PAGE_BYTES):
         raise BudgetError("文章响应预算无效")
     generation, path, manifest = current_generation(store_dir, account_id)
-    connection = _connect(path / "index.sqlite.enc")
+    connection = _connect(_shard_path(path, META_SHARD))
     fields = ("stable_id", "account_id", "generation", "source", "title", "account_name", "published_at", "url")
     text_fields = tuple(field for field in fields if field != "published_at")
     try:

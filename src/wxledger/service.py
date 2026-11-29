@@ -25,8 +25,9 @@ from . import __version__
 from .keys import KeyMaterial, PROFILE_ID, from_prompt, import_file, key_record_identity, load_material, store_material
 from . import profiles as profile_registry
 from .models import Account, jsonable
-from .parse import (FIXTURE_SCHEMA_ID, INDEX_FORMAT, INDEX_TABLES, create_index,
-                    index_database_usage, inspect_schema, merge_database, parse_database, validate_index)
+from .parse import (FIXTURE_SCHEMA_ID, INDEX_FORMAT, INDEX_TABLES, META_FORMAT, build_meta_index,
+                    create_index, index_database_usage, inspect_schema, merge_database,
+                    parse_database, validate_index, validate_meta_index)
 from .wechat3_schema import RECOGNIZED3_STATUS, WECHAT3_SCHEMA_ID
 from .wechat_favorite import FAVORITE_SCHEMA_ID, RECOGNIZED_FAVORITE_STATUS
 from .wechat_schema import RECOGNIZED_STATUS, WECHAT_SCHEMA_ID
@@ -85,6 +86,7 @@ def _serialized_index(connection: Any, limit: int = MAX_INDEX_BYTES) -> bytes:
         raise BudgetError(f"序列化索引超过 {limit // (1024 ** 2)} MiB 发布上限")
     return image
 MAX_TOTAL_TEXT_BYTES = 128 * 1024 * 1024
+MAX_META_BYTES = 512 * 1024 * 1024
 MAX_ARTICLE_RESPONSE_BYTES = 240_000
 
 
@@ -176,6 +178,16 @@ class WxLocalService:
                            "compress_content 实测在真实库 23.7 万行全为空，非空时按 BLOB=zstd / TEXT=UTF-8 解码",
                 "wechat3": "CompressContent 按 BLOB=zstd / TEXT=UTF-8 有界解码；仅合成库验证，未在真实 3.x 账号验证",
                 "divergence_policy": "两份正文都非空且不同时保留主字段，只把差异计数写入 notes",
+            },
+            "index_sharding": {
+                "files": {"index.sqlite.enc": "全量规范化索引（唯一事实来源）",
+                          "meta.sqlite.enc": "派生元数据投影：联系人/会话/文章/收藏 + 消息窄表，不含消息正文"},
+                "why": "整文件 AEAD 必须全量解密；查公众号不应先把聊天正文搬进内存",
+                "readers": {"articles/contacts/sessions/favorites/stats": "meta.sqlite.enc",
+                            "messages/search": "index.sqlite.enc"},
+                "fallback": "旧代缺 meta.sqlite.enc 时回退全量索引；文件存在但认证失败则报错，不静默降级",
+                "measured_real_linux": {"articles_stats_peak_rss": "385MB (was 4.9GB)",
+                                        "messages_peak_rss": "2.58GB"},
             },
             "article_network_fetch": "disabled",
         }
@@ -384,7 +396,8 @@ class WxLocalService:
             except NotFoundError:
                 existing = {}
             compatible = (existing.get("index_format") == INDEX_FORMAT
-                          and existing.get("compatibility_identity") == compatibility)
+                          and existing.get("compatibility_identity") == compatibility
+                          and existing.get("meta_format") == META_FORMAT)
             incremental = compatible and self.config.sync_strategy == "incremental"
             if incremental:
                 if index_digest(existing_path / "index.sqlite.enc") != existing.get("index_sha256"):
@@ -415,6 +428,7 @@ class WxLocalService:
                                  "inserted": 0, "updated": 0, "deleted": 0,
                                  "unchanged": sum(counts["unchanged"] for counts in noop_operations.values())}}
             index_path = writer.building / "index.sqlite.enc"
+            meta_path = writer.building / "meta.sqlite.enc"
             if incremental:
                 connection = memory_index(existing_path / "index.sqlite.enc", writable=True)
             else:
@@ -427,6 +441,7 @@ class WxLocalService:
             issues = []
             adapters = set()
             totals = dict.fromkeys(INDEX_TABLES, 0)
+            meta_counts: dict[str, int] = {}
             text_bytes = 0
             operations = {table: dict.fromkeys(("inserted", "updated", "deleted", "unchanged"), 0) for table in INDEX_TABLES}
             sync = {"strategy": "incremental" if incremental else "full",
@@ -493,6 +508,13 @@ class WxLocalService:
                 validate_index(connection, account.account_id, identities.keys())
                 connection.commit()
                 write_encrypted(index_path, _serialized_index(connection))
+                # 从同一份全量索引派生元数据投影：查询公众号/联系人只解这个小库。
+                meta = build_meta_index(connection)
+                try:
+                    meta_counts = validate_meta_index(meta, totals)
+                    write_encrypted(meta_path, _serialized_index(meta, MAX_META_BYTES))
+                finally:
+                    meta.close()
             except BaseException:
                 connection.rollback()
                 raise
@@ -509,6 +531,12 @@ class WxLocalService:
                 "automatic_key_capture": "implemented_linux_explicit_command_unverified_on_real_wechat",
                 "program_version": __version__, "index_format": INDEX_FORMAT,
                 "index_sha256": index_digest(index_path),
+                "meta_format": META_FORMAT,
+                "meta_sha256": index_digest(meta_path),
+                "meta_bytes": meta_path.stat().st_size,
+                "meta_records": meta_counts,
+                "meta_projection": ("derived_from_index_at_build_time; excludes message bodies; "
+                                    "queries fall back to the full index when this file is absent"),
                 "compatibility_identity": compatibility,
                 "compatibility": {"account_id": account.account_id, "database_root": account.db_dir,
                                   "config_identity": config_id, "source_mode": source_mode,

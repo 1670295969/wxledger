@@ -13,6 +13,7 @@ from functools import wraps
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
@@ -177,6 +178,12 @@ class StoreSecurity:
             raise DecryptError("加密对象认证失败；拒绝明文或损坏数据") from None
 
 
+    def stream_decryptor(self, purpose: str, tag: bytes, limit: int) -> "_StreamDecryptor":
+        """大对象流式解密写入端；密钥不出本对象。"""
+        self.require()
+        return _StreamDecryptor(self._key, purpose, tag, limit)
+
+
 def require_security(store_dir=None):
     security = _ACTIVE.get()
     if security is None:
@@ -210,21 +217,94 @@ def purpose_for(path):
         raise PermissionProblem("加密对象超出安全存储") from None
 
 
+class _StreamDecryptor:
+    """顺序解密写入端。
+
+    一次性 `AESGCM.decrypt()` 会为 1.24GB 索引同时驻留「输入副本 + 输出 + 返回副本」，
+    实测峰值 4.9GB。这里按 1MB 块就地解密，只保留一份明文；AEAD 语义不变：
+    先校验 MAGIC，AAD 仍是 `FORMAT:purpose`，末 16 字节作为 tag 参与认证，
+    在 `finish()` 通过前不交出任何明文。
+    """
+
+    __slots__ = ("key", "purpose", "tag", "limit", "head", "tail", "decryptor", "plaintext")
+
+    def __init__(self, key, purpose, tag, limit):
+        self.key = key
+        self.purpose = purpose
+        self.tag = tag
+        self.limit = limit
+        self.head = b""
+        self.tail = b""
+        self.decryptor = None
+        self.plaintext = bytearray()
+
+    def write(self, block):
+        if self.decryptor is None:
+            self.head += block
+            if len(self.head) <= len(MAGIC) + 12:
+                return len(block)
+            if not self.head.startswith(MAGIC):
+                raise DecryptError("加密对象认证失败；拒绝明文或损坏数据")
+            nonce = bytes(self.head[len(MAGIC):len(MAGIC) + 12])
+            block = self.head[len(MAGIC) + 12:]
+            self.head = b""
+            self.decryptor = Cipher(algorithms.AES(self.key), modes.GCM(nonce, self.tag)).decryptor()
+            self.decryptor.authenticate_additional_data((FORMAT + ":" + self.purpose).encode())
+        buffered = self.tail + block
+        if len(buffered) <= 16:
+            self.tail = buffered
+            return len(block)
+        emit, self.tail = buffered[:-16], buffered[-16:]
+        self.plaintext += self.decryptor.update(emit)
+        if len(self.plaintext) > self.limit:
+            raise DecryptError("解密对象超过读取预算")
+        return len(block)
+
+    def finish(self):
+        if self.decryptor is None or len(self.tail) != 16:
+            raise DecryptError("加密对象认证失败；拒绝明文或损坏数据")
+        try:
+            if self.tail != self.tag:
+                raise InvalidTag
+            self.decryptor.finalize()
+        except (ValueError, InvalidTag):
+            raise DecryptError("加密对象认证失败；拒绝明文或损坏数据") from None
+        return self.plaintext
+
+
+def _read_tail(path, size):
+    """只读密文末尾 size 字节（用于取 AEAD tag），避免为拿 tag 全文预读一遍。"""
+    import stat as stat_module
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (opened.st_nlink != 1 or opened.st_uid != os.geteuid()
+                or stat_module.S_IMODE(opened.st_mode) != 0o600):
+            raise DecryptError("加密对象属性异常；拒绝读取")
+        handle.seek(0, os.SEEK_END)
+        total = handle.tell()
+        if total < size:
+            raise DecryptError("加密对象认证失败；拒绝明文或损坏数据")
+        handle.seek(total - size)
+        tail = handle.read(size)
+        if len(tail) != size:
+            raise DecryptError("加密对象认证失败；拒绝明文或损坏数据")
+        return tail
+
+
 def read_encrypted(path, max_bytes):
-    require_security()
+    security = require_security()
     purpose = purpose_for(path)
     path = check_private_file(path)
     ensure_private_file(path)
     if path.stat().st_size > max_bytes + 128:
         raise DecryptError("加密对象超过读取预算")
     from .store import _read_index
-    import io
-    buffer = io.BytesIO()
-    _read_index(path, buffer, max_bytes=max_bytes + 128)
-    plaintext = require_security().decrypt(buffer.getvalue(), purpose)
-    if len(plaintext) > max_bytes:
-        raise DecryptError("解密对象超过读取预算")
-    return plaintext
+    # tag 只读文件尾 16 字节；主体一次性流式解密（走 _read_index 的文件身份校验）。
+    # 峰值从「输入×2 + 输出 + 内存库」降到「明文 + 内存库」。
+    sink = security.stream_decryptor(purpose, _read_tail(path, 16), max_bytes)
+    _read_index(path, sink, max_bytes=max_bytes + 128)
+    return sink.finish()
 
 
 def write_encrypted(path, data):
@@ -250,6 +330,9 @@ def memory_index(path, *, writable=False):
         source.execute("PRAGMA temp_store=MEMORY")
         source.execute("PRAGMA trusted_schema=OFF")
         source.deserialize(data)
+        # deserialize 已把整库拷进 SQLite 自己的内存，明文字节不再需要，
+        # 立刻释放，避免"明文 + 内存库"两份长期共存。
+        data = None
         if writable:
             target = sqlite3.connect(":memory:")
             target.execute("PRAGMA temp_store=MEMORY")

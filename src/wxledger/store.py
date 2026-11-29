@@ -213,8 +213,11 @@ class GenerationWriter:
                         continue
                     root = path.lstat()
                     safe = stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid() and stat.S_IMODE(root.st_mode) == 0o700
-                    # 已发布 generation 只允许这三个固定文件/目录；异常内容绝不递归删除。
-                    if set(item.name for item in path.iterdir()) != {"data", "index.sqlite.enc", "manifest.json.enc"}:
+                    # 已发布 generation 只允许这些固定文件/目录（meta 投影为可选，兼容旧代）；
+                    # 异常内容绝不递归删除。
+                    names = {entry.name for entry in path.iterdir()}
+                    if not {"data", "index.sqlite.enc", "manifest.json.enc"} <= names <= {
+                            "data", "index.sqlite.enc", "meta.sqlite.enc", "manifest.json.enc"}:
                         continue
                     for item in path.iterdir():
                         info = item.lstat()
@@ -288,12 +291,13 @@ def _load_json(path: Path, max_bytes: int) -> dict[str, Any]:
 
 
 def _check_index(directory: Path) -> None:
-    check_private_file(directory / "index.sqlite.enc", missing_ok=True)
-    # Published indexes are immutable. SQLite can look up these sidecars on open.
-    for suffix in ("-journal", "-wal", "-shm"):
-        sidecar = checked_path(directory / f"index.sqlite.enc{suffix}")
-        if sidecar.exists():
-            raise SnapshotError(f"已发布索引存在意外 sidecar: {sidecar.name}")
+    for name in ("index.sqlite.enc", "meta.sqlite.enc"):
+        check_private_file(directory / name, missing_ok=True)
+        # Published indexes are immutable. SQLite can look up these sidecars on open.
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = checked_path(directory / f"{name}{suffix}")
+            if sidecar.exists():
+                raise SnapshotError(f"已发布索引存在意外 sidecar: {sidecar.name}")
 
 
 def _file_version(info):

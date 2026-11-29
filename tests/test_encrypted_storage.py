@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import (STORAGE_PASSPHRASE, assert_no_plaintext, call_tool, create_encrypted_fixture,
-                     create_plain_fixture, password_pipe, synthetic_service)
+                     create_plain_fixture, encrypted_connection, password_pipe, synthetic_service)
 from wxledger.config import RuntimeConfig, load_config
 from wxledger.errors import BudgetError, ConfigurationError, CursorError, DecryptError, NotFoundError, PermissionProblem, SnapshotError, KeyStoreError
 from wxledger.keys import PROFILE_ID, load_material
@@ -149,6 +149,92 @@ class EncryptedStorageTests(unittest.TestCase):
             second.write_bytes(first.read_bytes())
             with self.assertRaises(DecryptError):
                 read_encrypted(second, 4096)
+
+    def test_streaming_decrypt_round_trips_and_rejects_middle_tampering(self):
+        """流式解密必须与一次性解密等价，且中部篡改/截断/魔数错误一律拒绝。"""
+        security = self.service.security
+        payload = os.urandom(6 * 1024 * 1024 + 7)
+        path = self.config.store_dir / "synthetic-stream-object.enc"
+        with security.activate():
+            write_encrypted(path, payload)
+            self.assertEqual(bytes(read_encrypted(path, 8 * 1024 * 1024)), payload)
+            raw = path.read_bytes()
+            middle = len(raw) // 2
+            path.write_bytes(raw[:middle] + bytes([raw[middle] ^ 1]) + raw[middle + 1:])
+            with self.assertRaises(DecryptError):
+                read_encrypted(path, 8 * 1024 * 1024)
+            path.write_bytes(raw[:-8])
+            with self.assertRaises(DecryptError):
+                read_encrypted(path, 8 * 1024 * 1024)
+            path.write_bytes(b"WXLOCAL-BOGUS-1\0" + raw[16:])
+            with self.assertRaises(DecryptError):
+                read_encrypted(path, 8 * 1024 * 1024)
+
+    def test_meta_projection_is_published_without_message_bodies_and_matches_full_index(self):
+        """元数据投影必须与全量索引计数一致，且不携带任何消息正文列。"""
+        self.service.refresh()
+        with self.service.security.activate():
+            generation = current_generation(self.config.store_dir, self.account)[1]
+        meta_path = generation / "meta.sqlite.enc"
+        self.assertTrue(meta_path.is_file())
+        meta = encrypted_connection(meta_path)
+        index = encrypted_connection(generation / "index.sqlite.enc")
+        try:
+            self.assertEqual(meta.execute("PRAGMA user_version").fetchone(), (1,))
+            names = {row[0] for row in meta.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            self.assertEqual(names, {"contacts", "sessions", "articles", "favorites", "message_index"})
+            self.assertEqual([row[1] for row in meta.execute("PRAGMA table_info(message_index)")],
+                             ["stable_id", "timestamp", "conversation_id", "sender_id"])
+            for table in ("contacts", "sessions", "articles", "favorites"):
+                self.assertEqual(meta.execute(f"SELECT count(*) FROM {table}").fetchone()[0],
+                                 index.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+            self.assertEqual(meta.execute("SELECT count(*) FROM message_index").fetchone()[0],
+                             index.execute("SELECT count(*) FROM messages").fetchone()[0])
+            # 消息正文绝不能进小库：任何列都不得等于全量消息 content。
+            body = index.execute("SELECT content FROM messages LIMIT 1").fetchone()[0]
+            columns = [row[1] for row in meta.execute("PRAGMA table_info(message_index)")]
+            dumped = " ".join(str(meta.execute(
+                f"SELECT {','.join(columns)} FROM message_index LIMIT 1").fetchone()))
+            self.assertNotIn(body, dumped)
+        finally:
+            meta.close()
+            index.close()
+        assert_no_plaintext(self, generation, self.markers)
+
+    def test_absent_meta_projection_falls_back_to_full_index(self):
+        """旧代没有小库时查询仍可用（结果一致），只是内存回到全量。"""
+        self.service.refresh()
+        before = self.service.articles()
+        with self.service.security.activate():
+            generation = current_generation(self.config.store_dir, self.account)[1]
+        meta_path = generation / "meta.sqlite.enc"
+        original = meta_path.read_bytes()
+        meta_path.unlink()
+        try:
+            self.assertEqual(self.service.articles(), before)
+            self.assertEqual(self.service.contacts()["items"][0]["display_name"], self.markers[2])
+            self.assertEqual(self.service.stats()["indexed_totals"]["messages"], 1)
+        finally:
+            meta_path.write_bytes(original)
+
+    def test_corrupted_meta_projection_fails_closed_instead_of_using_full_index(self):
+        """小库存在但认证失败时必须报错，不能静默降级（否则掩盖篡改并顶爆内存）。"""
+        self.service.refresh()
+        with self.service.security.activate():
+            generation = current_generation(self.config.store_dir, self.account)[1]
+        meta_path = generation / "meta.sqlite.enc"
+        original = meta_path.read_bytes()
+        corrupted = original[:-1] + bytes([original[-1] ^ 1])
+        meta_path.write_bytes(corrupted)
+        try:
+            with self.assertRaises((DecryptError, SnapshotError)):
+                self.service.articles()
+            with self.assertRaises((DecryptError, SnapshotError)):
+                self.service.stats()
+            self.assertEqual(meta_path.read_bytes(), corrupted)
+        finally:
+            meta_path.write_bytes(original)
 
     def test_index_and_manifest_corruption_never_return_partial_data_or_rebuild(self):
         result = self.service.refresh()

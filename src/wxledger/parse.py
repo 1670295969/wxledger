@@ -10,11 +10,34 @@ from pathlib import Path
 from urllib.parse import quote
 from typing import Any
 
-from .errors import BudgetError, SchemaError
+from .errors import BudgetError, PermissionProblem, SchemaError
 from .models import Article, Contact, Favorite, Message, Session
 
 INDEX_FORMAT = "wxlocal.normalized-index.v3"
 INDEX_TABLES = ("messages", "contacts", "sessions", "articles", "favorites")
+
+# --- 派生元数据投影（meta.sqlite.enc） -------------------------------------
+# 认证加密必须整文件进出，导致"查一篇文章"要先把 1.21GB（其中 972MB 是聊天正文）
+# 全量解密进内存。这里把非消息表 + 消息的"时间/会话/发送者"窄投影单独发布成一个
+# 小库，查询时只解小库。它**不含任何消息正文**，也不参与增量变更判定——每次刷新
+# 都从全量索引重新派生，全量索引仍是唯一事实来源。
+META_FORMAT = "wxlocal.meta-projection.v1"
+META_MIRRORED_TABLES = ("contacts", "sessions", "articles", "favorites")
+META_TABLES = META_MIRRORED_TABLES + ("message_index",)
+META_SCHEMA = (
+    "CREATE TABLE contacts (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, contact_id TEXT NOT NULL, display_name TEXT NOT NULL, kind TEXT NOT NULL);"
+    "CREATE INDEX contacts_order ON contacts(contact_id, stable_id);"
+    "CREATE TABLE sessions (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, contact_id TEXT NOT NULL, last_timestamp INTEGER NOT NULL, unread_count INTEGER);"
+    "CREATE INDEX sessions_order ON sessions(last_timestamp DESC, stable_id);"
+    "CREATE TABLE articles (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, account_name TEXT NOT NULL, published_at INTEGER, url TEXT, content TEXT);"
+    "CREATE INDEX articles_order ON articles(published_at, stable_id);"
+    "CREATE TABLE favorites (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, local_id INTEGER NOT NULL, kind INTEGER NOT NULL, saved_at INTEGER NOT NULL, title TEXT NOT NULL, description TEXT, url TEXT, account_name TEXT, source_type TEXT, content TEXT NOT NULL);"
+    "CREATE INDEX favorites_order ON favorites(saved_at, stable_id);"
+    "CREATE INDEX favorites_kind ON favorites(kind, saved_at, stable_id);"
+    "CREATE TABLE message_index (stable_id TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL);"
+    "CREATE INDEX message_index_order ON message_index(timestamp, stable_id);"
+    "PRAGMA user_version = 1;"
+)
 FIXTURE_SCHEMA_ID = "wxlocal.synthetic-fixture.v1"
 TABLES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "wxlocal_messages": (
@@ -371,6 +394,67 @@ def create_index(path: Path, parsed: list[ParsedDatabase], account_id: str, gene
     finally:
         if not borrowed:
             connection.close()
+
+
+def build_meta_index(index: sqlite3.Connection) -> sqlite3.Connection:
+    """从全量索引派生元数据投影库；不含任何消息正文。
+
+    只做拷贝，不做判定：记录是否变化由全量索引负责，投影永远跟随它重建。
+    """
+    if any(row[2] for row in index.execute("PRAGMA database_list")):
+        raise PermissionProblem("源索引必须位于内存")
+    meta = sqlite3.connect(":memory:")
+    try:
+        meta.execute("PRAGMA temp_store=MEMORY")
+        meta.execute("PRAGMA secure_delete=ON")
+        meta.executescript(META_SCHEMA)
+        for table in META_MIRRORED_TABLES:
+            columns = [row[1] for row in index.execute(f"PRAGMA table_info({table})")]
+            if not columns:
+                raise SchemaError(f"全量索引缺少表 {table}")
+            insert = f"INSERT INTO {table} VALUES ({','.join('?' for _ in columns)})"
+            cursor = index.execute(f"SELECT {','.join(columns)} FROM {table}")
+            while True:
+                batch = cursor.fetchmany(4096)
+                if not batch:
+                    break
+                meta.executemany(insert, batch)
+        cursor = index.execute("SELECT stable_id,timestamp,conversation_id,sender_id FROM messages")
+        while True:
+            batch = cursor.fetchmany(8192)
+            if not batch:
+                break
+            meta.executemany("INSERT INTO message_index VALUES (?,?,?,?)", batch)
+        meta.commit()
+        return meta
+    except BaseException:
+        meta.close()
+        raise
+
+
+def validate_meta_index(meta: sqlite3.Connection, totals: dict[str, int]) -> dict[str, int]:
+    """投影必须与全量索引计数逐一相等，且不得携带正文列。"""
+    try:
+        if meta.execute("PRAGMA user_version").fetchone() != (1,):
+            raise SchemaError("元数据投影版本无效")
+        names = {row[0] for row in meta.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        if names != set(META_TABLES):
+            raise SchemaError("元数据投影表集合无效")
+        if [row[1] for row in meta.execute("PRAGMA table_info(message_index)")] != [
+                "stable_id", "timestamp", "conversation_id", "sender_id"]:
+            raise SchemaError("元数据投影的消息窄表结构无效（不得含正文列）")
+        counts = {table: int(meta.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+                  for table in META_TABLES}
+        expected = {table: totals[table] for table in META_MIRRORED_TABLES}
+        expected["message_index"] = totals["messages"]
+        if counts != expected:
+            raise SchemaError("元数据投影记录数与全量索引不一致")
+        if meta.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise SchemaError("元数据投影未通过 integrity_check")
+        return counts
+    except sqlite3.Error as exc:
+        raise SchemaError("元数据投影校验失败") from exc
 
 
 def merge_database(connection: sqlite3.Connection, source_path: str,

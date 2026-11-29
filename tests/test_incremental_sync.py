@@ -231,13 +231,15 @@ class IncrementalSyncTests(unittest.TestCase):
         old_rows = self.rows()
         old_index = self.index()
         old_bytes = old_index.read_bytes()
-        statements = []
+        per_connection = []
         real_connect = sqlite3.connect
 
         def traced_connect(database, *args, **kwargs):
             connection = real_connect(database, *args, **kwargs)
             if database == ":memory:":
-                connection.set_trace_callback(statements.append)
+                bucket = []
+                per_connection.append(bucket)
+                connection.set_trace_callback(bucket.append)
             return connection
 
         self.update_first()
@@ -256,6 +258,11 @@ class IncrementalSyncTests(unittest.TestCase):
             expected.update((table, "DELETE", stable_id) for stable_id in old.keys() - new.keys())
             expected.update((table, "UPDATE", stable_id) for stable_id in old.keys() & new.keys()
                             if old[stable_id] != new[stable_id])
+        # 只认全量索引连接的语句：它是唯一会触及 record_owners 的内存库。
+        # 元数据投影库（meta.sqlite.enc）每次刷新都从全量索引重新派生，
+        # 其中的全量 INSERT 是派生成本，不是"重写未变化的业务行"。
+        statements = [statement for bucket in per_connection
+                      if any("record_owners" in item for item in bucket) for statement in bucket]
         actual = []
         pattern = r"^\s*(INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+[\"`\[]?(messages|contacts|sessions|articles)\b"
         for statement in statements:
