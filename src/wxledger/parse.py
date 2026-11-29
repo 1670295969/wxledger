@@ -1,0 +1,475 @@
+"""合成结构与公开微信候选结构的严格识别、分发和规范化索引。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import astuple, dataclass, fields
+from pathlib import Path
+from urllib.parse import quote
+from typing import Any
+
+from .errors import BudgetError, SchemaError
+from .models import Article, Contact, Favorite, Message, Session
+
+INDEX_FORMAT = "wxlocal.normalized-index.v3"
+INDEX_TABLES = ("messages", "contacts", "sessions", "articles", "favorites")
+FIXTURE_SCHEMA_ID = "wxlocal.synthetic-fixture.v1"
+TABLES: dict[str, tuple[tuple[str, str, bool], ...]] = {
+    "wxlocal_messages": (
+        ("id", "TEXT", True),
+        ("conversation_id", "TEXT", True),
+        ("sender_id", "TEXT", True),
+        ("timestamp", "INTEGER", True),
+        ("content", "TEXT", True),
+    ),
+    "wxlocal_contacts": (
+        ("id", "TEXT", True),
+        ("display_name", "TEXT", True),
+        ("kind", "TEXT", True),
+    ),
+    "wxlocal_sessions": (
+        ("id", "TEXT", True),
+        ("contact_id", "TEXT", True),
+        ("last_timestamp", "INTEGER", True),
+        ("unread_count", "INTEGER", True),
+    ),
+    "wxlocal_articles": (
+        ("id", "TEXT", True),
+        ("title", "TEXT", True),
+        ("account_name", "TEXT", True),
+        ("published_at", "INTEGER", False),
+        ("url", "TEXT", False),
+        ("content", "TEXT", False),
+    ),
+}
+EXPECTED_TABLE_NAMES = {"wxlocal_schema", *TABLES}
+
+
+@dataclass(frozen=True)
+class SchemaInspection:
+    status: str
+    schema_id: str | None
+    fingerprint: str
+    tables: tuple[str, ...]
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ParsedDatabase:
+    source_path: str
+    fingerprint: str
+    messages: tuple[Message, ...]
+    contacts: tuple[Contact, ...]
+    sessions: tuple[Session, ...]
+    articles: tuple[Article, ...]
+    # 适配器如实上报的"看得到但没读"的计数（例如压缩正文行数），不参与索引，
+    # 只用于 manifest/coverage，避免静默丢弃。
+    notes: tuple[str, ...] = ()
+    # 收藏单独成表：只在 favorite.db 里出现，其他库恒为空。
+    favorites: tuple[Favorite, ...] = ()
+
+
+def _connection(path: Path) -> sqlite3.Connection:
+    if hasattr(path, "execute"):
+        from .security import BorrowedConnection
+        return BorrowedConnection(path)
+    uri = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+# 微信 4.x 每个会话一张 Msg_<md5> 表，单库实测 317~390 张表，128 张的旧上限不够用。
+MAX_SCHEMA_TABLES = 2048
+MAX_SCHEMA_COLUMNS = 128
+
+
+def _identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _schema_shape(connection: sqlite3.Connection) -> tuple[tuple[str, tuple[tuple[Any, ...], ...]], ...]:
+    names = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchmany(MAX_SCHEMA_TABLES + 1)
+    if len(names) > MAX_SCHEMA_TABLES:
+        raise BudgetError("超过结构检查表数预算")
+    shape = []
+    for (name,) in names:
+        columns = connection.execute(f"PRAGMA table_info({_identifier(name)})").fetchmany(MAX_SCHEMA_COLUMNS + 1)
+        if len(columns) > MAX_SCHEMA_COLUMNS:
+            raise BudgetError("超过结构检查列数预算")
+        shape.append((name, tuple((row[1], str(row[2]).upper(), int(row[3]), int(row[5])) for row in columns)))
+    return tuple(shape)
+
+
+def _fingerprint(shape: tuple[tuple[str, tuple[tuple[Any, ...], ...]], ...]) -> str:
+    payload = json.dumps(shape, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def _known_shape(shape: tuple[tuple[str, tuple[tuple[Any, ...], ...]], ...]) -> bool:
+    if {name for name, _ in shape} != EXPECTED_TABLE_NAMES:
+        return False
+    by_name = dict(shape)
+    marker = by_name["wxlocal_schema"]
+    if tuple(row[:2] for row in marker) != (("schema_id", "TEXT"),):
+        return False
+    for table_name, expected in TABLES.items():
+        actual = by_name[table_name]
+        normalized = tuple((name, type_name, bool(notnull)) for name, type_name, notnull, _ in actual)
+        if normalized != expected:
+            return False
+        if not actual or actual[0][3] != 1 or any(row[3] for row in actual[1:]):
+            return False
+    return True
+
+
+def inspect_schema(path: Path) -> SchemaInspection:
+    try:
+        connection = _connection(path)
+        try:
+            shape = _schema_shape(connection)
+            fingerprint = _fingerprint(shape)
+            names = tuple(name for name, _ in shape)
+            schema_id = None
+            if "wxlocal_schema" in names:
+                columns = {row[1] for row in connection.execute('PRAGMA table_info("wxlocal_schema")')}
+                if "schema_id" in columns:
+                    row = connection.execute("SELECT schema_id FROM wxlocal_schema LIMIT 1").fetchone()
+                    schema_id = str(row[0]) if row else None
+            if _known_shape(shape) and schema_id == FIXTURE_SCHEMA_ID:
+                return SchemaInspection("recognized_fixture", schema_id, fingerprint, names)
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return SchemaInspection("unreadable", None, "", (), "database could not be inspected")
+    from .wechat3_schema import inspect_wechat3_schema
+    from .wechat_schema import inspect_wechat_schema
+
+    inspection = inspect_wechat_schema(path)
+    if inspection.status in {"unknown", "unsupported", "unreadable"}:
+        if inspection.status == "unknown":
+            # 收藏库自成一类结构（fav_db_item），既不是 4.x 消息库也不是 3.x Msg 库，
+            # 所以在两种消息结构都没认出来时先做一次严格识别。收藏库形状不对
+            # （缺审计字段/标签表变形）必须如实报 unsupported，不能被后面的 unknown 覆盖。
+            from .wechat_favorite import (RECOGNIZED_FAVORITE_STATUS, inspect_favorite_schema)
+            favorite = inspect_favorite_schema(path)
+            if favorite.status in {RECOGNIZED_FAVORITE_STATUS, "unsupported"}:
+                return favorite
+        # 4.x 候选是严格白名单；不匹配时再按 3.x 公开结构检查一次，仍不匹配就保留 4.x 的结论。
+        fallback = inspect_wechat3_schema(path)
+        if fallback.status != "unknown":
+            return fallback
+    return inspection
+
+
+def _stable_id(source: str, table: str, local_id: str) -> str:
+    digest = hashlib.sha256(f"{source}\0{table}\0{local_id}".encode("utf-8")).hexdigest()
+    return f"{table}:{digest}"
+
+
+def parse_database(
+    path: Path,
+    account_id: str,
+    generation: str,
+    source_path: str,
+    *,
+    max_records: int = 50_000,
+    max_text_bytes: int = 32 * 1024 * 1024,
+) -> ParsedDatabase:
+    if (type(max_records) is not int or not 1 <= max_records <= 1_000_000
+            or type(max_text_bytes) is not int or not 1 <= max_text_bytes <= 2 * 1024**3):
+        raise BudgetError("解析预算无效")
+    inspection = inspect_schema(path)
+    if inspection.status == "recognized_wechat3_candidate":
+        from dataclasses import replace
+
+        from .wechat3_schema import parse_wechat3_database
+        from .wechat_schema import DEFAULT_LIMITS
+
+        return parse_wechat3_database(path, account_id, generation, source_path,
+                                      limits=replace(DEFAULT_LIMITS, max_rows=max_records,
+                                                     max_text_bytes=max_text_bytes))
+    if inspection.status == "recognized_wechat_candidate":
+        from .wechat_schema import parse_wechat_database, DEFAULT_LIMITS
+        from dataclasses import replace
+
+        return parse_wechat_database(path, account_id, generation, source_path,
+                                     limits=replace(DEFAULT_LIMITS, max_rows=max_records,
+                                                    max_text_bytes=max_text_bytes))
+    if inspection.status == "recognized_favorite_candidate":
+        from dataclasses import replace
+
+        from .wechat_favorite import DEFAULT_LIMITS as FAVORITE_LIMITS
+        from .wechat_favorite import parse_favorite_database
+
+        return parse_favorite_database(path, account_id, generation, source_path,
+                                       limits=replace(FAVORITE_LIMITS, max_rows=max_records,
+                                                      max_text_bytes=max_text_bytes))
+    if inspection.status != "recognized_fixture":
+        raise SchemaError(
+            f"未知或不可读 schema，已拒绝按文件名猜测字段含义: {source_path} "
+            f"(fingerprint={inspection.fingerprint or 'unavailable'})"
+        )
+    connection = _connection(path)
+    try:
+        table_counts = {
+            table: int(connection.execute(f"SELECT count(*) FROM {_identifier(table)}").fetchone()[0])
+            for table in TABLES
+        }
+        if sum(table_counts.values()) > max_records:
+            raise BudgetError(f"{source_path} 超过每库记录预算")
+        text_bytes = 0
+        for table, columns in TABLES.items():
+            expression = "+".join(
+                f"length(CAST(coalesce({_identifier(name)},'') AS BLOB))"
+                for name, kind, _ in columns if kind == "TEXT"
+            )
+            text_bytes += int(connection.execute(
+                f"SELECT coalesce(sum({expression}),0) FROM {_identifier(table)}"
+            ).fetchone()[0])
+            if text_bytes > max_text_bytes:
+                raise BudgetError(f"{source_path} 超过每库文本预算")
+        messages = tuple(
+            Message(
+                _stable_id(source_path, "wxlocal_messages", row[0]),
+                account_id,
+                generation,
+                f"{source_path}:wxlocal_messages",
+                row[1],
+                row[2],
+                int(row[3]),
+                row[4],
+            )
+            for row in connection.execute(
+                "SELECT id, conversation_id, sender_id, timestamp, content "
+                "FROM wxlocal_messages ORDER BY timestamp, id"
+            )
+        )
+        contacts = tuple(
+            Contact(
+                _stable_id(source_path, "wxlocal_contacts", row[0]),
+                account_id,
+                generation,
+                f"{source_path}:wxlocal_contacts",
+                row[0],
+                row[1],
+                row[2],
+            )
+            for row in connection.execute(
+                "SELECT id, display_name, kind FROM wxlocal_contacts ORDER BY id"
+            )
+        )
+        sessions = tuple(
+            Session(
+                _stable_id(source_path, "wxlocal_sessions", row[0]),
+                account_id,
+                generation,
+                f"{source_path}:wxlocal_sessions",
+                row[1],
+                int(row[2]),
+                int(row[3]),
+            )
+            for row in connection.execute(
+                "SELECT id, contact_id, last_timestamp, unread_count "
+                "FROM wxlocal_sessions ORDER BY last_timestamp, id"
+            )
+        )
+        articles = tuple(
+            Article(
+                _stable_id(source_path, "wxlocal_articles", row[0]),
+                account_id,
+                generation,
+                f"{source_path}:wxlocal_articles",
+                row[1],
+                row[2],
+                int(row[3]) if row[3] is not None else None,
+                row[4],
+                row[5],
+            )
+            for row in connection.execute(
+                "SELECT id, title, account_name, published_at, url, content "
+                "FROM wxlocal_articles ORDER BY published_at, id"
+            )
+        )
+        return ParsedDatabase(source_path, inspection.fingerprint, messages, contacts, sessions, articles)
+    except (BudgetError, SchemaError):
+        raise
+    except sqlite3.Error as exc:
+        raise SchemaError(f"fixture schema 数据读取失败: {source_path}") from exc
+    finally:
+        connection.close()
+
+
+def create_index(path: Path, parsed: list[ParsedDatabase], account_id: str, generation: str,
+                 *, base_index: Path | None = None) -> dict[str, int]:
+    from .errors import PermissionProblem
+    if base_index is not None or not hasattr(path, "execute"):
+        raise PermissionProblem("索引仅允许在显式内存连接中创建，禁止明文路径")
+    if any(row[2] for row in path.execute("PRAGMA database_list")):
+        raise PermissionProblem("索引连接必须全部位于内存")
+    borrowed = True
+    connection = path
+    try:
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.executescript(
+            "CREATE TABLE messages (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, timestamp INTEGER NOT NULL, content TEXT NOT NULL);"
+            "CREATE INDEX messages_order ON messages(timestamp, stable_id);"
+            "CREATE INDEX messages_conversation ON messages(conversation_id, timestamp, stable_id);"
+            "CREATE TABLE contacts (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, contact_id TEXT NOT NULL, display_name TEXT NOT NULL, kind TEXT NOT NULL);"
+            "CREATE INDEX contacts_order ON contacts(contact_id, stable_id);"
+            "CREATE TABLE sessions (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, contact_id TEXT NOT NULL, last_timestamp INTEGER NOT NULL, unread_count INTEGER);"
+            "CREATE INDEX sessions_order ON sessions(last_timestamp DESC, stable_id);"
+            "CREATE TABLE articles (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, account_name TEXT NOT NULL, published_at INTEGER, url TEXT, content TEXT);"
+            "CREATE INDEX articles_order ON articles(published_at, stable_id);"
+            "CREATE TABLE favorites (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, local_id INTEGER NOT NULL, kind INTEGER NOT NULL, saved_at INTEGER NOT NULL, title TEXT NOT NULL, description TEXT, url TEXT, account_name TEXT, source_type TEXT, content TEXT NOT NULL);"
+            "CREATE INDEX favorites_order ON favorites(saved_at, stable_id);"
+            "CREATE INDEX favorites_kind ON favorites(kind, saved_at, stable_id);"
+            "CREATE TABLE record_owners (database_path TEXT NOT NULL, record_table TEXT NOT NULL, stable_id TEXT NOT NULL, PRIMARY KEY(record_table, stable_id));"
+            "CREATE INDEX record_owners_database ON record_owners(database_path, record_table, stable_id);"
+            "PRAGMA user_version = 3;"
+        )
+        totals = {"messages": 0, "contacts": 0, "sessions": 0, "articles": 0, "favorites": 0}
+        for database in parsed:
+            for table in INDEX_TABLES:
+                connection.executemany(
+                    "INSERT INTO record_owners VALUES (?,?,?)",
+                    [(database.source_path, table, item.stable_id) for item in getattr(database, table)],
+                )
+            connection.executemany(
+                "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)",
+                [(item.stable_id, item.account_id, item.generation, item.source, item.conversation_id, item.sender_id, item.timestamp, item.content) for item in database.messages],
+            )
+            connection.executemany(
+                "INSERT INTO contacts VALUES (?,?,?,?,?,?,?)",
+                [(item.stable_id, item.account_id, item.generation, item.source, item.contact_id, item.display_name, item.kind) for item in database.contacts],
+            )
+            connection.executemany(
+                "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
+                [(item.stable_id, item.account_id, item.generation, item.source, item.contact_id, item.last_timestamp, item.unread_count) for item in database.sessions],
+            )
+            connection.executemany(
+                "INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,?)",
+                [(item.stable_id, item.account_id, item.generation, item.source, item.title, item.account_name, item.published_at, item.url, item.content) for item in database.articles],
+            )
+            connection.executemany(
+                "INSERT INTO favorites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(item.stable_id, item.account_id, item.generation, item.source, item.local_id, item.kind, item.saved_at, item.title, item.description, item.url, item.account_name, item.source_type, item.content) for item in database.favorites],
+            )
+            totals["messages"] += len(database.messages)
+            totals["contacts"] += len(database.contacts)
+            totals["sessions"] += len(database.sessions)
+            totals["articles"] += len(database.articles)
+            totals["favorites"] += len(database.favorites)
+        connection.commit()
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        if integrity != ("ok",):
+            raise SchemaError("规范化索引未通过 integrity_check")
+        return totals
+    finally:
+        if not borrowed:
+            connection.close()
+
+
+def merge_database(connection: sqlite3.Connection, source_path: str,
+                   database: ParsedDatabase | None) -> dict[str, dict[str, int]]:
+    """在调用方的新代事务内只修改确实变化的记录，归属不使用路径前缀匹配。"""
+    connection.execute("PRAGMA secure_delete=ON")
+    operations = {}
+    for table in INDEX_TABLES:
+        old = {
+            row[0]: tuple(row)
+            for row in connection.execute(
+                f"SELECT r.* FROM {table} r JOIN record_owners o "
+                "ON o.record_table=? AND o.stable_id=r.stable_id WHERE o.database_path=?",
+                (table, source_path),
+            )
+        }
+        new = {item.stable_id: astuple(item) for item in getattr(database, table)} if database else {}
+        counts = {"inserted": 0, "updated": 0, "deleted": 0, "unchanged": 0}
+        columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+        for stable_id in old.keys() - new.keys():
+            connection.execute(f"DELETE FROM {table} WHERE stable_id=?", (stable_id,))
+            connection.execute("DELETE FROM record_owners WHERE record_table=? AND stable_id=?", (table, stable_id))
+            counts["deleted"] += 1
+        for stable_id, values in new.items():
+            previous = old.get(stable_id)
+            if previous is None:
+                connection.execute(f"INSERT INTO {table} VALUES ({','.join('?' for _ in values)})", values)
+                connection.execute("INSERT INTO record_owners VALUES (?,?,?)", (source_path, table, stable_id))
+                counts["inserted"] += 1
+            elif previous[:2] + previous[3:] != values[:2] + values[3:]:
+                assignments = ','.join(f'{column}=?' for column in columns[1:])
+                connection.execute(f"UPDATE {table} SET {assignments} WHERE stable_id=?", values[1:] + (stable_id,))
+                counts["updated"] += 1
+            else:
+                counts["unchanged"] += 1
+        operations[table] = counts
+    return operations
+
+
+def validate_index(connection: sqlite3.Connection, account_id: str, database_paths) -> None:
+    """拒绝损坏的格式、跨账号记录及不完整/错配归属；不信任manifest计数。"""
+    allowed = set(database_paths)
+    try:
+        if connection.execute("PRAGMA user_version").fetchone() != (3,):
+            raise SchemaError("规范化索引版本无效")
+        objects = connection.execute("SELECT type,name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
+        expected_tables = set(INDEX_TABLES) | {"record_owners"}
+        if {name for kind, name in objects if kind == "table"} != expected_tables:
+            raise SchemaError("规范化索引表集合无效")
+        if any(kind not in {"table", "index"} for kind, _ in objects):
+            raise SchemaError("规范化索引包含非预期对象")
+        models = {"messages": Message, "contacts": Contact, "sessions": Session,
+                  "articles": Article, "favorites": Favorite}
+        for table, model in models.items():
+            columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+            if columns != [field.name for field in fields(model)]:
+                raise SchemaError("规范化索引字段无效")
+            if connection.execute(f"SELECT 1 FROM {table} WHERE account_id != ? OR account_id IS NULL LIMIT 1", (account_id,)).fetchone():
+                raise SchemaError("规范化索引账号不匹配")
+            if connection.execute(
+                f"SELECT 1 FROM {table} r LEFT JOIN record_owners o ON o.record_table=? AND o.stable_id=r.stable_id "
+                "GROUP BY r.stable_id HAVING count(o.stable_id) != 1 LIMIT 1", (table,)
+            ).fetchone():
+                raise SchemaError("规范化索引记录归属不完整")
+            if connection.execute(
+                f"SELECT 1 FROM record_owners o LEFT JOIN {table} r ON r.stable_id=o.stable_id "
+                "WHERE o.record_table=? AND (r.stable_id IS NULL OR "
+                "substr(r.source,1,length(o.database_path)+1) != o.database_path || ':' OR "
+                "length(substr(r.source,length(o.database_path)+2))=0 OR "
+                "instr(substr(r.source,length(o.database_path)+2),':')>0) LIMIT 1", (table,)
+            ).fetchone():
+                raise SchemaError("规范化索引记录归属错配")
+        if [row[1] for row in connection.execute("PRAGMA table_info(record_owners)")] != ["database_path", "record_table", "stable_id"]:
+            raise SchemaError("规范化索引归属字段无效")
+        for path, table in connection.execute("SELECT DISTINCT database_path,record_table FROM record_owners"):
+            if path not in allowed or table not in INDEX_TABLES:
+                raise SchemaError("规范化索引包含未知数据库归属")
+        if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise SchemaError("规范化索引完整性校验失败")
+    except sqlite3.Error as exc:
+        raise SchemaError("规范化索引无法安全复用") from exc
+
+
+def index_database_usage(connection: sqlite3.Connection, source_path: str) -> tuple[dict[str, int], int]:
+    counts = {}
+    text_bytes = 0
+    for table in INDEX_TABLES:
+        columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")
+                   if str(row[2]).upper() == "TEXT"]
+        expression = "+".join(f"length(CAST(coalesce(r.{_identifier(field)},'') AS BLOB))"
+                              for field in columns)
+        expression += "+" + "+".join(
+            f"length(CAST(o.{field} AS BLOB))" for field in ("database_path", "record_table", "stable_id")
+        )
+        count, size = connection.execute(
+            f"SELECT count(*), coalesce(sum({expression}),0) FROM {table} r JOIN record_owners o "
+            "ON o.record_table=? AND o.stable_id=r.stable_id WHERE o.database_path=?",
+            (table, source_path),
+        ).fetchone()
+        counts[table] = count
+        text_bytes += size
+    return counts, text_bytes

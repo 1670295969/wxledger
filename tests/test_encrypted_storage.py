@@ -1,0 +1,394 @@
+"""只使用临时合成数据的认证加密与显式解锁验收。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from helpers import (STORAGE_PASSPHRASE, assert_no_plaintext, call_tool, create_encrypted_fixture,
+                     create_plain_fixture, password_pipe, synthetic_service)
+from wxledger.config import RuntimeConfig, load_config
+from wxledger.errors import BudgetError, ConfigurationError, CursorError, DecryptError, NotFoundError, PermissionProblem, SnapshotError, KeyStoreError
+from wxledger.keys import PROFILE_ID, load_material
+from wxledger.security import StoreSecurity, account_hash, read_encrypted, write_encrypted, read_passphrase_fd
+from wxledger.service import WxLocalService
+from wxledger.store import current_generation, generation_writer
+
+
+class EncryptedStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="wxledger-encryption-synthetic-")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.account = "SYNTHETIC_ACCOUNT_PRIVATE_MARKER_6429"
+        self.source = self.base / "source"
+        self.database = self.source / self.account / "db_storage" / "message.db"
+        self.database.parent.mkdir(parents=True)
+        self.markers = [self.account, "SYNTHETIC_MESSAGE_PRIVATE_MARKER_9251",
+                        "SYNTHETIC_CONTACT_PRIVATE_MARKER_8763", "SYNTHETIC_ARTICLE_PRIVATE_MARKER_1274",
+                        "SYNTHETIC_PUBLISHER_PRIVATE_MARKER_4719", "SYNTHETIC_SOURCE_KEY_MARKER_2391"]
+        create_encrypted_fixture(self.database, self.markers[-1],
+                                 [("one", "conversation", "sender", 1, self.markers[1])],
+                                 [("article", self.markers[3], self.markers[4], 1, None, self.markers[3])])
+        import sqlcipher3
+        with contextlib.closing(sqlcipher3.connect(self.database)) as connection:
+            connection.execute("PRAGMA key = '" + self.markers[-1] + "'")
+            connection.execute("INSERT INTO wxlocal_contacts VALUES ('contact', ?, 'person')", (self.markers[2],))
+            connection.commit()
+        self.config = RuntimeConfig(root=self.source, account_id=self.account,
+                                    store_dir=self.base / "store", export_dir=self.base / "exports")
+        self.service = synthetic_service(self.config)
+        self.service.import_key_prompt(self.account, "message.db", "passphrase", self.markers[-1])
+
+    def test_entire_store_contains_no_plaintext_including_manifest_current_keys_and_sidecars(self):
+        result = self.service.refresh()
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(self.service.messages()["items"][0]["content"], self.markers[1])
+        self.assertEqual(self.service.contacts()["items"][0]["display_name"], self.markers[2])
+        self.assertEqual(self.service.article(self.service.articles()["items"][0]["stable_id"])["content"], self.markers[3])
+        assert_no_plaintext(self, self.config.store_dir, [*self.markers, STORAGE_PASSPHRASE,
+                            base64.b64encode(self.markers[-1].encode()), b"SQLite format 3"])
+        for path in self.config.store_dir.rglob("*"):
+            for marker in self.markers:
+                self.assertNotIn(marker, str(path.relative_to(self.config.store_dir)))
+        self.assertFalse(list(self.config.store_dir.rglob("*-wal")))
+        self.assertFalse(list(self.config.store_dir.rglob("*-journal")))
+
+    def test_parse_has_no_plaintext_temporary_file_even_before_cleanup(self):
+        from wxledger import service as module
+        real_parse = module.parse_database
+        observed = []
+
+        def inspect_and_parse(*args, **kwargs):
+            assert_no_plaintext(self, self.config.store_dir, self.markers)
+            self.assertFalse(list(self.config.store_dir.rglob(".wxledger-decrypt-*")))
+            observed.append(True)
+            return real_parse(*args, **kwargs)
+
+        with mock.patch.object(module, "parse_database", side_effect=inspect_and_parse):
+            self.service.refresh()
+        self.assertTrue(observed)
+
+    def test_failed_build_never_publishes_or_leaves_plaintext(self):
+        initial = self.service.refresh()
+        from wxledger import service as module
+        with mock.patch.object(module, "merge_database", side_effect=SnapshotError("合成解析后故障")):
+            full = synthetic_service(replace(self.config, sync_strategy="full"))
+            with self.assertRaises(SnapshotError):
+                full.refresh()
+        self.assertEqual(self.service.messages()["generation"], initial["generation"])
+        assert_no_plaintext(self, self.config.store_dir, self.markers)
+        self.assertFalse(list(self.config.store_dir.rglob(".building-*")))
+
+    def test_locked_or_wrong_password_service_and_low_level_reads_fail_closed(self):
+        self.service.refresh()
+        locked = WxLocalService(self.config)
+        for method in (locked.messages, locked.contacts, locked.articles, locked.refresh):
+            with self.subTest(method=method.__name__), self.assertRaises(PermissionProblem):
+                method()
+        with self.assertRaises(DecryptError):
+            locked.unlock("synthetic-wrong-storage-password")
+        with self.assertRaises(PermissionProblem):
+            locked.messages()
+        with self.assertRaises(PermissionProblem):
+            current_generation(self.config.store_dir, self.account)
+        locked.unlock(STORAGE_PASSPHRASE)
+        self.assertEqual(locked.messages()["items"][0]["content"], self.markers[1])
+        locked.security.lock()
+        with self.assertRaises(PermissionProblem):
+            locked.messages()
+
+    def test_initialization_cannot_overwrite_reset_or_migrate_legacy_state(self):
+        metadata = self.config.store_dir / "security.json"
+        before = metadata.read_bytes()
+        with self.assertRaises(ConfigurationError):
+            StoreSecurity(self.config.store_dir).initialize("replacement-synthetic-password")
+        self.assertEqual(metadata.read_bytes(), before)
+        legacy = self.base / "legacy"
+        legacy.mkdir()
+        sentinel = legacy / "index.sqlite"
+        sentinel.write_bytes(b"SQLite format 3\x00SYNTHETIC_LEGACY_PRIVATE")
+        original = sentinel.read_bytes()
+        security = StoreSecurity(legacy)
+        with self.assertRaises(ConfigurationError):
+            security.initialize(STORAGE_PASSPHRASE)
+        with self.assertRaises(ConfigurationError):
+            security.unlock(STORAGE_PASSPHRASE)
+        self.assertEqual(sentinel.read_bytes(), original)
+        self.assertEqual([item.name for item in legacy.iterdir() if item.name != ".security.lock"], ["index.sqlite"])
+
+    def test_aead_corruption_cross_purpose_cross_path_cross_store_replays_fail_closed(self):
+        security = self.service.security
+        data = security.encrypt(self.markers[1].encode(), "synthetic-purpose-a")
+        self.assertEqual(security.decrypt(data, "synthetic-purpose-a"), self.markers[1].encode())
+        for purpose, payload in (("synthetic-purpose-b", data),
+                                 ("synthetic-purpose-a", data[:-1] + bytes([data[-1] ^ 1])),
+                                 ("synthetic-purpose-a", self.markers[1].encode()),
+                                 ("synthetic-purpose-a", data[:12])):
+            with self.subTest(purpose=purpose), self.assertRaises(DecryptError):
+                security.decrypt(payload, purpose)
+        other = StoreSecurity(self.base / "other-store")
+        other.initialize(STORAGE_PASSPHRASE)
+        with self.assertRaises(DecryptError):
+            other.decrypt(data, "synthetic-purpose-a")
+        first = self.config.store_dir / "synthetic-first.enc"
+        second = self.config.store_dir / "synthetic-second.enc"
+        with security.activate():
+            write_encrypted(first, b"synthetic-authenticated-object")
+            second.write_bytes(first.read_bytes())
+            with self.assertRaises(DecryptError):
+                read_encrypted(second, 4096)
+
+    def test_index_and_manifest_corruption_never_return_partial_data_or_rebuild(self):
+        result = self.service.refresh()
+        manifest = Path(result["manifest"])
+        index = manifest.parent / "index.sqlite.enc"
+        for path in (manifest, index):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                corrupted = original[:-1] + bytes([original[-1] ^ 1])
+                path.write_bytes(corrupted)
+                try:
+                    for operation in (self.service.messages, self.service.refresh):
+                        with self.assertRaises((DecryptError, SnapshotError)):
+                            operation()
+                    self.assertEqual(path.read_bytes(), corrupted)
+                finally:
+                    path.write_bytes(original)
+
+    def test_generation_and_key_ciphertexts_cannot_be_replayed_to_other_paths(self):
+        initial = self.service.refresh()
+        first_manifest = Path(initial["manifest"])
+        first_index = first_manifest.parent / "index.sqlite.enc"
+        second_service = synthetic_service(replace(self.config, sync_strategy="full"))
+        next_result = second_service.refresh()
+        second_manifest = Path(next_result["manifest"])
+        second_index = second_manifest.parent / "index.sqlite.enc"
+        for source, target in ((first_manifest, second_manifest), (first_index, second_index)):
+            with self.subTest(path=target.name):
+                original = target.read_bytes()
+                target.write_bytes(source.read_bytes())
+                try:
+                    with self.assertRaises((DecryptError, SnapshotError)):
+                        second_service.messages()
+                finally:
+                    target.write_bytes(original)
+        key = next((self.config.store_dir / "keys" / account_hash(self.account)).glob("*.enc"))
+        original = second_index.read_bytes()
+        second_index.write_bytes(key.read_bytes())
+        try:
+            with self.assertRaises((DecryptError, SnapshotError)):
+                second_service.messages()
+        finally:
+            second_index.write_bytes(original)
+        assert_no_plaintext(self, self.config.store_dir, self.markers)
+
+    def test_plaintext_export_requires_per_call_authorization_not_configuration(self):
+        self.service.refresh()
+        with self.assertRaises(PermissionProblem):
+            self.service.export()
+        self.assertFalse(self.config.export_dir.exists())
+        with self.assertRaises(TypeError):
+            replace(self.config, allow_plaintext_export=True)
+        config = self.base / "export-config.json"
+        config.write_text(json.dumps({"allow_plaintext_export": True}))
+        with self.assertRaises(ConfigurationError):
+            load_config(config)
+        exported = self.service.export("messages", "jsonl", allow_plaintext_export=True)
+        self.assertIn(self.markers[1], Path(exported["path"]).read_text())
+        before = list(self.config.export_dir.iterdir())
+        with self.assertRaises(PermissionProblem):
+            self.service.export()
+        self.assertEqual(list(self.config.export_dir.iterdir()), before)
+        assert_no_plaintext(self, self.config.store_dir, self.markers)
+
+    def test_config_forbids_secrets_and_environment_cannot_unlock(self):
+        self.service.refresh()
+        for name in ("passphrase", "master_password", "unlock_password", "storage_key", "unlock_fd"):
+            path = self.base / "config.json"
+            path.write_text(json.dumps({name: STORAGE_PASSPHRASE}))
+            with self.subTest(name=name), self.assertRaises(ConfigurationError):
+                load_config(path)
+        with mock.patch.dict(os.environ, {"WXLOCAL_PASSPHRASE": STORAGE_PASSPHRASE,
+                                         "WXLOCAL_MASTER_PASSWORD": STORAGE_PASSPHRASE}):
+            locked = WxLocalService(self.config)
+            with self.assertRaises(PermissionProblem):
+                locked.messages()
+        self.assertNotIn(STORAGE_PASSPHRASE, repr(self.service.security))
+        self.assertNotIn(STORAGE_PASSPHRASE, repr(self.config))
+
+    def test_legacy_base64_source_key_is_rejected_without_automatic_migration(self):
+        digest = hashlib.sha256(b"message.db").hexdigest()
+        directory = self.config.store_dir / "keys" / account_hash(self.account)
+        encrypted = directory / (digest + ".enc")
+        encrypted.unlink()
+        legacy = directory / (digest + ".json")
+        record = {"format": 1, "kind": "passphrase", "secret_b64": base64.b64encode(self.markers[-1].encode()).decode(),
+                  "salt_hex": self.database.read_bytes()[:16].hex(), "profile_id": PROFILE_ID,
+                  "account_id": self.account, "database_path": "message.db"}
+        legacy.write_text(json.dumps(record))
+        legacy.chmod(0o600)
+        before = legacy.read_bytes()
+        with self.service.security.activate():
+            with self.assertRaises((KeyStoreError, ConfigurationError, PermissionProblem)):
+                load_material(self.config.store_dir, self.account, "message.db", self.database.read_bytes()[:16])
+        self.assertEqual(legacy.read_bytes(), before)
+        self.assertFalse(encrypted.exists())
+
+    def cli(self, arguments, passphrase=STORAGE_PASSPHRASE):
+        with password_pipe(passphrase) as descriptor:
+            argv = [sys.executable, "-m", "wxledger.cli", *arguments, "--passphrase-fd", str(descriptor)]
+            self.assertNotIn(passphrase, argv)
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+            self.assertNotIn(passphrase, env.values())
+            return subprocess.run(argv, pass_fds=(descriptor,), capture_output=True, text=True,
+                                  env=env, timeout=20)
+
+    def test_real_cli_init_unlock_wrong_password_and_default_export(self):
+        source = self.base / "cli-source" / "synthetic-cli-account" / "db_storage" / "message.db"
+        source.parent.mkdir(parents=True)
+        create_plain_fixture(source, [("one", "conversation", "sender", 1, "synthetic-cli-message")])
+        store = self.base / "cli-store"
+        scope = ["--root", str(self.base / "cli-source"), "--store", str(store),
+                 "--account", "synthetic-cli-account"]
+        initialized = self.cli(["store", "init", *scope])
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        self.assertTrue(json.loads(initialized.stdout)["encrypted"])
+        repeated = self.cli(["store", "init", *scope])
+        self.assertNotEqual(repeated.returncode, 0)
+        refresh = self.cli(["refresh", *scope])
+        self.assertEqual(refresh.returncode, 0, refresh.stderr)
+        page = self.cli(["messages", *scope])
+        self.assertEqual(page.returncode, 0, page.stderr)
+        self.assertEqual(json.loads(page.stdout)["items"][0]["content"], "synthetic-cli-message")
+        wrong = self.cli(["messages", *scope], "synthetic-wrong-cli-password")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertEqual(wrong.stdout, "")
+        self.assertNotIn("synthetic-cli-message", wrong.stderr)
+        refused = self.cli(["export", *scope])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, "")
+        allowed = self.cli(["export", *scope, "--export-dir", str(self.base / "cli-exports"),
+                            "--allow-plaintext-export"])
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("synthetic-cli-message", Path(json.loads(allowed.stdout)["path"]).read_text())
+        assert_no_plaintext(self, store, ["synthetic-cli-message", "synthetic-cli-account", STORAGE_PASSPHRASE])
+
+    def test_same_account_other_root_cannot_read_cached_service_cli_or_mcp_data(self):
+        self.service.refresh()
+        article_id = self.service.articles()["items"][0]["stable_id"]
+        page = self.service.messages(limit=1)
+        other_root = self.base / "other-source"
+        other_database = other_root / self.account / "db_storage" / "message.db"
+        other_database.parent.mkdir(parents=True)
+        create_plain_fixture(other_database, [("other", "conversation", "sender", 1, "other-root-only")])
+        other = synthetic_service(replace(self.config, root=other_root))
+        for operation in (other.messages, other.contacts, other.sessions, other.articles,
+                          lambda: other.article(article_id),
+                          lambda: other.export(allow_plaintext_export=True)):
+            with self.subTest(operation=operation), self.assertRaises(NotFoundError):
+                operation()
+        status = other.status()
+        self.assertNotIn("generation", status["store"])
+        self.assertNotIn(self.markers[1], json.dumps(status))
+        scope = ["--root", str(other_root), "--account", self.account, "--store", str(self.config.store_dir)]
+        for arguments in (["messages", *scope], ["article", article_id, *scope],
+                          ["export", *scope, "--allow-plaintext-export"]):
+            result = self.cli(arguments)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn(self.markers[1], result.stderr)
+        from wxledger.mcp_server import create_server
+        server = create_server(other, allow_plaintext_export=True)
+        async def exercise():
+            for name, arguments in (("get_messages", {}), ("get_article", {"stable_id": article_id}), ("export", {})):
+                result = await call_tool(server, name, arguments)
+                self.assertTrue(result.is_error)
+                self.assertNotIn(self.markers[1], result.model_dump_json())
+        asyncio.run(exercise())
+        other.refresh()
+        with self.assertRaises(NotFoundError):
+            self.service.messages()
+        self.assertEqual(page["items"][0]["content"], self.markers[1])
+
+    def test_old_cursor_cannot_cross_database_root_after_other_root_refresh(self):
+        import sqlcipher3
+        with contextlib.closing(sqlcipher3.connect(self.database)) as connection:
+            connection.execute("PRAGMA key = '" + self.markers[-1] + "'")
+            connection.execute("INSERT INTO wxlocal_messages VALUES ('two','conversation','sender',2,'second-private-message')")
+            connection.commit()
+        self.service.refresh()
+        cursor = self.service.messages(limit=1)["next_cursor"]
+        self.assertTrue(cursor)
+        other_root = self.base / "cursor-other-source"
+        database = other_root / self.account / "db_storage" / "message.db"
+        database.parent.mkdir(parents=True)
+        create_plain_fixture(database, [("other", "conversation", "sender", 1, "other-root-only")])
+        other = synthetic_service(replace(self.config, root=other_root))
+        for phase in ("before", "after"):
+            if phase == "after":
+                other.refresh()
+            with self.subTest(phase=phase), self.assertRaises((NotFoundError, CursorError)):
+                other.messages(limit=1, cursor=cursor)
+        self.assertNotIn("second-private-message", json.dumps(other.messages()))
+
+    def test_mcp_export_permission_is_fixed_at_startup_and_not_tool_arguments(self):
+        from wxledger.mcp_server import create_server
+        self.service.refresh()
+        async def exercise():
+            refused = create_server(self.service)
+            tools = await refused.list_tools()
+            tool = next(tool for tool in tools if tool.name == "export")
+            self.assertNotIn("allow_plaintext_export", tool.input_schema.get("properties", {}))
+            result = await call_tool(refused, "export", {})
+            self.assertTrue(result.is_error)
+            self.assertFalse(self.config.export_dir.exists())
+            result = await call_tool(refused, "export", {"allow_plaintext_export": True})
+            self.assertTrue(result.is_error)
+            self.assertFalse(self.config.export_dir.exists())
+            allowed = create_server(self.service, allow_plaintext_export=True)
+            result = await call_tool(allowed, "export", {"kind": "messages"})
+            self.assertFalse(result.is_error)
+            self.assertIn(self.markers[1], Path(result.structured_content["path"]).read_text())
+            self.assertTrue((await call_tool(refused, "export", {})).is_error)
+        asyncio.run(exercise())
+
+    def test_inspect_result_over_budget_fails_closed(self):
+        import sqlcipher3
+        with contextlib.closing(sqlcipher3.connect(self.database)) as connection:
+            connection.execute("PRAGMA key = '" + self.markers[-1] + "'")
+            connection.execute('CREATE TABLE "' + "t" * 300_000 + '" (id TEXT)')
+            connection.commit()
+        with self.assertRaises(BudgetError):
+            self.service.inspect_schema()
+
+    def test_locked_accounts_are_not_disclosed(self):
+        self.service.refresh()
+        locked = WxLocalService(self.config)
+        with self.assertRaises(PermissionProblem):
+            locked.list_accounts()
+
+    def test_fd_reader_is_bounded_and_never_reads_stdio(self):
+        for descriptor in (-1, 0, 1, 2, True):
+            with self.subTest(descriptor=descriptor), self.assertRaises(ConfigurationError):
+                read_passphrase_fd(descriptor)
+        with password_pipe() as descriptor:
+            self.assertEqual(read_passphrase_fd(descriptor), STORAGE_PASSPHRASE.encode())
+        with password_pipe("x" * 4097) as descriptor:
+            with self.assertRaises(ConfigurationError):
+                read_passphrase_fd(descriptor)
+
+
+if __name__ == "__main__":
+    unittest.main()

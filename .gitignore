@@ -1,0 +1,27 @@
+# 构建产物
+build/
+dist/
+*.egg-info/
+*.whl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行时数据：绝不能进仓库
+*.pass
+master.pass
+config.json
+store/
+exports/
+*.enc
+*.jsonl
+*.sqlite
+*.db
+
+# 本地产物
+.pytest_cache/
+.coverage
+htmlcov/

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77,<81", "wheel>=0.41,<1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wxledger"
+version = "0.5.0"
+description = "WxLedger — 本人授权下的微信本地数据读取与导出工具（只读，CLI + MCP）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "wxledger contributors" }]
+keywords = ["wechat", "sqlcipher", "export", "forensics"]
+
+dependencies = [
+    "mcp==2.3.0",
+    "cryptography==50.0.2",
+    "sqlcipher3-binary==0.6.0",
+]
+
+[project.optional-dependencies]
+compression = ["zstandard>=0.23,<1"]
+
+[project.scripts]
+wxledger = "wxledger.cli:main"
+wxledger-mcp = "wxledger.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+wxledger = ["py.typed"]

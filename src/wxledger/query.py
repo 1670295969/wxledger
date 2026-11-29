@@ -1,0 +1,603 @@
+"""Bounded read-only queries over one immutable generation."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from .errors import BudgetError, CursorError, NotFoundError
+from .models import Page
+from .policy import check_private_file
+from .store import current_generation, open_generation, generation_reader
+from . import timewindow
+
+MAX_PAGE_ITEMS = 200
+MAX_PAGE_BYTES = 256_000
+MAX_CURSOR_BYTES = 2048
+
+
+def _connect(index_path: Path) -> sqlite3.Connection:
+    from .security import memory_index
+    connection = memory_index(index_path)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def _filters_hash(filters: dict[str, Any]) -> str:
+    value = json.dumps(filters, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _decode_cursor(cursor: str, account_id: str, kind: str, filter_hash: str) -> dict[str, Any]:
+    if not isinstance(cursor, str) or len(cursor.encode("utf-8")) > MAX_CURSOR_BYTES:
+        raise CursorError("cursor 超出长度限制")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise CursorError("cursor 格式无效") from exc
+    if (
+        not isinstance(value, dict)
+        or value.get("format") != 1
+        or value.get("account_id") != account_id
+        or value.get("kind") != kind
+        or value.get("filter_hash") != filter_hash
+        or not isinstance(value.get("generation"), str)
+        or not isinstance(value.get("key"), list)
+    ):
+        raise CursorError("cursor 与账号、筛选条件或结果类型不匹配")
+    return value
+
+
+def _encode_cursor(account_id: str, generation: str, kind: str, filter_hash: str, key: list[Any]) -> str:
+    value = {
+        "format": 1,
+        "account_id": account_id,
+        "generation": generation,
+        "kind": kind,
+        "filter_hash": filter_hash,
+        "key": key,
+    }
+    encoded = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=")
+
+
+def _generation(
+    store_dir: Path, account_id: str, cursor: str | None, kind: str, filter_hash: str
+) -> tuple[str, Path, dict[str, Any], dict[str, Any] | None]:
+    if cursor:
+        value = _decode_cursor(cursor, account_id, kind, filter_hash)
+        generation, path, manifest = open_generation(store_dir, account_id, value["generation"])
+        return generation, path, manifest, value
+    generation, path, manifest = current_generation(store_dir, account_id)
+    return generation, path, manifest, None
+
+
+def _after_condition(kind: str, key: list[Any], descending: bool = False) -> tuple[str, list[Any]]:
+    try:
+        if kind in {"messages", "search"} and len(key) == 2:
+            timestamp, stable_id = int(key[0]), str(key[1])
+            if descending:
+                return "timestamp < ? OR (timestamp = ? AND stable_id < ?)", [timestamp, timestamp, stable_id]
+            return "timestamp > ? OR (timestamp = ? AND stable_id > ?)", [timestamp, timestamp, stable_id]
+        if kind == "contacts" and len(key) == 2:
+            contact_id, stable_id = map(str, key)
+            return "contact_id > ? OR (contact_id = ? AND stable_id > ?)", [contact_id, contact_id, stable_id]
+        if kind == "sessions" and len(key) == 2:
+            timestamp, stable_id = int(key[0]), str(key[1])
+            return "last_timestamp < ? OR (last_timestamp = ? AND stable_id > ?)", [timestamp, timestamp, stable_id]
+        if kind == "articles" and len(key) == 2:
+            published, stable_id = key[0], str(key[1])
+            if published is None:
+                return "published_at IS NOT NULL OR (published_at IS NULL AND stable_id > ?)", [stable_id]
+            published = int(published)
+            return "published_at > ? OR (published_at = ? AND stable_id > ?)", [published, published, stable_id]
+        if kind in {"favorites", "favorites_search"} and len(key) == 2:
+            saved_at, stable_id = int(key[0]), str(key[1])
+            if descending:
+                return "saved_at < ? OR (saved_at = ? AND stable_id < ?)", [saved_at, saved_at, stable_id]
+            return "saved_at > ? OR (saved_at = ? AND stable_id > ?)", [saved_at, saved_at, stable_id]
+    except (ValueError, TypeError) as exc:
+        raise CursorError("cursor 排序位置无效") from exc
+    raise CursorError("cursor 的排序位置无效")
+
+
+def _apply_cursor(sql: str, kind: str, key: list[Any], descending: bool = False) -> tuple[str, list[Any]]:
+    try:
+        select_part, order_part = sql.rsplit(" ORDER BY ", 1)
+    except ValueError as exc:
+        raise ValueError("internal query has no stable order") from exc
+    condition, params = _after_condition(kind, key, descending)
+    joiner = " AND " if " WHERE " in select_part else " WHERE "
+    return select_part + joiner + "(" + condition + ") ORDER BY " + order_part, params
+
+
+def _page_bytes(items: list[dict[str, Any]], generation: str, status: str, cursor: str | None) -> int:
+    """按 CLI/MCP 最保守的 ASCII 转义序列化整个分页信封。"""
+    payload = {"items": items, "generation": generation, "next_cursor": cursor, "status": status}
+    return len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+
+
+@generation_reader
+def _page(
+    store_dir: Path,
+    account_id: str,
+    kind: str,
+    filters: dict[str, Any],
+    cursor: str | None,
+    limit: int,
+    sql: str,
+    params: list[Any],
+    key_from_row,
+    transform,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+    descending: bool = False,
+) -> Page:
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit 必须是正整数")
+    limit = min(limit, MAX_PAGE_ITEMS)
+    filter_hash = _filters_hash(filters)
+    generation, path, manifest, cursor_value = _generation(store_dir, account_id, cursor, kind, filter_hash)
+    if cursor_value is not None:
+        sql, cursor_params = _apply_cursor(sql, kind, cursor_value["key"], descending)
+        params.extend(cursor_params)
+    params.append(limit + 1)
+    connection = _connect(path / "index.sqlite.enc")
+    try:
+        rows = connection.execute(sql, params).fetchall()
+    finally:
+        connection.close()
+    status = str(manifest.get("status", "partial"))
+    has_more = len(rows) > limit
+    visible = rows[:limit]
+    output: list[dict[str, Any]] = []
+    keys: list[list[Any]] = []
+    used = 2  # 信封内 items 数组的括号与分隔符
+    for position, row in enumerate(visible):
+        item = transform(row)
+        item["generation"] = generation
+        item["content_untrusted"] = True
+        encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) + used > max_page_bytes:
+            if not output:
+                # 首条即超预算：仍要下发（随后按字符收缩），是否续页取决于后面是否还有行。
+                output.append(item)
+                keys.append(key_from_row(row))
+                has_more = position < len(rows) - 1
+            else:
+                # 当前行未下发，它本身即是待续记录，必须给出游标。
+                has_more = True
+            break
+        output.append(item)
+        keys.append(key_from_row(row))
+        used += len(encoded) + 1
+
+    def cursor_for(count: int) -> str | None:
+        if not has_more or count <= 0:
+            return None
+        cursor = _encode_cursor(account_id, generation, kind, filter_hash, keys[count - 1])
+        if len(cursor.encode("utf-8")) > MAX_CURSOR_BYTES:
+            # 不得生成解码端必然拒绝的游标：宁可失败，也不静默截断结果。
+            raise BudgetError("分页游标超出长度上限，拒绝返回不可用游标")
+        return cursor
+
+    while len(output) > 1 and _page_bytes(
+        output, generation, status, cursor_for(len(output))
+    ) > max_page_bytes:
+        output.pop()
+        keys.pop()
+        has_more = True
+    next_cursor = cursor_for(len(output)) if output else None
+    if not _page_bytes(output, generation, status, next_cursor) <= max_page_bytes:
+        if not output:
+            raise BudgetError("分页响应预算无法容纳空页")
+        content = output[0].get("content")
+        if not isinstance(content, str) or not content:
+            raise BudgetError("单条记录超过 MCP/CLI 响应预算")
+        # 单条即超预算：按字符二分收缩正文，最大限度保留可读内容。
+        output[0]["truncated"] = True
+        low, high = 0, len(content)
+        while low < high:
+            middle = (low + high + 1) // 2
+            output[0]["content"] = content[:middle]
+            if _page_bytes(output, generation, status, next_cursor) <= max_page_bytes:
+                low = middle
+            else:
+                high = middle - 1
+        output[0]["content"] = content[:low]
+        if _page_bytes(output, generation, status, next_cursor) > max_page_bytes:
+            raise BudgetError("单条记录超过 MCP/CLI 响应预算")
+    return Page(tuple(output), generation, next_cursor, status)
+
+
+def list_contacts(store_dir: Path, account_id: str, limit: int = 100, cursor: str | None = None, *, max_page_bytes: int = MAX_PAGE_BYTES) -> Page:
+    sql = "SELECT stable_id, account_id, generation, source, contact_id, display_name, kind FROM contacts ORDER BY contact_id, stable_id LIMIT ?"
+    return _page(store_dir, account_id, "contacts", {}, cursor, limit, sql, [], lambda row: [row["contact_id"], row["stable_id"]], lambda row: dict(row), max_page_bytes)
+
+
+def list_sessions(store_dir: Path, account_id: str, limit: int = 100, cursor: str | None = None, *, max_page_bytes: int = MAX_PAGE_BYTES) -> Page:
+    sql = "SELECT stable_id, account_id, generation, source, contact_id, last_timestamp, unread_count FROM sessions ORDER BY last_timestamp DESC, stable_id LIMIT ?"
+    return _page(store_dir, account_id, "sessions", {}, cursor, limit, sql, [], lambda row: [row["last_timestamp"], row["stable_id"]], lambda row: dict(row), max_page_bytes)
+
+
+def get_messages(
+    store_dir: Path,
+    account_id: str,
+    limit: int = 100,
+    cursor: str | None = None,
+    conversation_id: str | None = None,
+    *,
+    order: str = "asc",
+    since: str | int | None = None,
+    until: str | int | None = None,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+) -> Page:
+    if order not in {"asc", "desc"}:
+        raise ValueError("order 只能是 asc 或 desc")
+    descending = order == "desc"
+    start, end = timewindow.parse_window(since, until)
+    # order 与时间窗都参与筛选指纹：正序游标、旧时间窗游标都不能拿到别的结果集里继续用。
+    filters = {"conversation_id": conversation_id, "order": order, "since": start, "until": end}
+    direction = "DESC" if descending else "ASC"
+    clauses: list[str] = []
+    params: list[Any] = []
+    if conversation_id is not None:
+        clauses.append("conversation_id = ?")
+        params.append(conversation_id)
+    window_clauses, window_params = timewindow.conditions("timestamp", start, end)
+    clauses.extend(window_clauses)
+    params.extend(window_params)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (
+        "SELECT stable_id, account_id, generation, source, conversation_id, sender_id, timestamp, content "
+        "FROM messages" + where + f" ORDER BY timestamp {direction}, stable_id {direction} LIMIT ?"
+    )
+    return _page(
+        store_dir,
+        account_id,
+        "messages",
+        filters,
+        cursor,
+        limit,
+        sql,
+        params,
+        lambda row: [row["timestamp"], row["stable_id"]],
+        lambda row: dict(row),
+        max_page_bytes,
+        descending=descending,
+    )
+
+
+def search_messages(
+    store_dir: Path,
+    account_id: str,
+    query: str,
+    limit: int = 100,
+    cursor: str | None = None,
+    *,
+    order: str = "asc",
+    since: str | int | None = None,
+    until: str | int | None = None,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+) -> Page:
+    if not isinstance(query, str) or not query or len(query.encode("utf-8")) > 1024:
+        raise ValueError("search query 必须为 1..1024 UTF-8 字节")
+    if order not in {"asc", "desc"}:
+        raise ValueError("order 只能是 asc 或 desc")
+    descending = order == "desc"
+    start, end = timewindow.parse_window(since, until)
+    escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    # order 与时间窗都参与筛选指纹：正序游标、旧时间窗游标都不能拿到别的结果集里继续用。
+    filters = {"query": query, "order": order, "since": start, "until": end}
+    direction = "DESC" if descending else "ASC"
+    clauses = ["content LIKE ? ESCAPE '!'"]
+    params: list[Any] = [f"%{escaped}%"]
+    window_clauses, window_params = timewindow.conditions("timestamp", start, end)
+    clauses.extend(window_clauses)
+    params.extend(window_params)
+    sql = (
+        "SELECT stable_id, account_id, generation, source, conversation_id, sender_id, timestamp, content "
+        "FROM messages WHERE " + " AND ".join(clauses)
+        + f" ORDER BY timestamp {direction}, stable_id {direction} LIMIT ?"
+    )
+    return _page(
+        store_dir,
+        account_id,
+        "search",
+        filters,
+        cursor,
+        limit,
+        sql,
+        params,
+        lambda row: [row["timestamp"], row["stable_id"]],
+        lambda row: dict(row),
+        max_page_bytes,
+        descending=descending,
+    )
+
+
+def list_articles(
+    store_dir: Path,
+    account_id: str,
+    limit: int = 100,
+    cursor: str | None = None,
+    *,
+    since: str | int | None = None,
+    until: str | int | None = None,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+) -> Page:
+    # published_at 可为 NULL，游标语义按升序定义，故此处不提供逆序（避免 NULL 排序歧义）。
+    start, end = timewindow.parse_window(since, until)
+    filters = {"since": start, "until": end}
+    window_clauses, window_params = timewindow.conditions("published_at", start, end)
+    where = (" WHERE " + " AND ".join(window_clauses)) if window_clauses else ""
+    sql = (
+        "SELECT stable_id, account_id, generation, source, title, account_name, published_at, url "
+        "FROM articles" + where + " ORDER BY published_at, stable_id LIMIT ?"
+    )
+    return _page(store_dir, account_id, "articles", filters, cursor, limit, sql, window_params,
+                 lambda row: [row["published_at"], row["stable_id"]], lambda row: dict(row), max_page_bytes)
+
+
+FAVORITE_FIELDS = ("stable_id", "account_id", "generation", "source", "local_id", "kind",
+                   "saved_at", "title", "description", "url", "account_name", "source_type")
+
+
+def list_favorites(
+    store_dir: Path,
+    account_id: str,
+    limit: int = 100,
+    cursor: str | None = None,
+    *,
+    kind: int | None = None,
+    order: str = "desc",
+    since: str | int | None = None,
+    until: str | int | None = None,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+) -> Page:
+    """列出收藏。默认按收藏时间倒序（最近收藏在前）。
+
+    收藏原文（content）不在这里返回：单条可达数十 KB，列表场景只需要标题与链接；
+    需要原文用 export。kind 对应微信 favitem 的 type（5=文章/链接，2=图片，8=文件，
+    1=文本），未知类型照常返回，不丢弃。
+    """
+    if order not in {"asc", "desc"}:
+        raise ValueError("order 只能是 asc 或 desc")
+    if kind is not None and (type(kind) is not int or kind < 0):
+        raise ValueError("kind 必须是非负整数")
+    descending = order == "desc"
+    start, end = timewindow.parse_window(since, until)
+    # kind/order/时间窗都进筛选指纹：换筛选条件或换方向的游标必须被拒绝。
+    filters = {"kind": kind, "order": order, "since": start, "until": end}
+    direction = "DESC" if descending else "ASC"
+    clauses: list[str] = []
+    params: list[Any] = []
+    if kind is not None:
+        clauses.append("kind = ?")
+        params.append(kind)
+    window_clauses, window_params = timewindow.conditions("saved_at", start, end)
+    clauses.extend(window_clauses)
+    params.extend(window_params)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (
+        "SELECT " + ",".join(FAVORITE_FIELDS) + " FROM favorites" + where
+        + f" ORDER BY saved_at {direction}, stable_id {direction} LIMIT ?"
+    )
+    return _page(
+        store_dir,
+        account_id,
+        "favorites",
+        filters,
+        cursor,
+        limit,
+        sql,
+        params,
+        lambda row: [row["saved_at"], row["stable_id"]],
+        lambda row: dict(row),
+        max_page_bytes,
+        descending=descending,
+    )
+
+
+def search_favorites(
+    store_dir: Path,
+    account_id: str,
+    query: str,
+    limit: int = 100,
+    cursor: str | None = None,
+    *,
+    order: str = "desc",
+    since: str | int | None = None,
+    until: str | int | None = None,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+) -> Page:
+    """在收藏的标题、摘要、链接里搜。原文 XML 不参与匹配（不是正文，且会放大误命中）。"""
+    if not isinstance(query, str) or not query or len(query.encode("utf-8")) > 1024:
+        raise ValueError("search query 必须为 1..1024 UTF-8 字节")
+    if order not in {"asc", "desc"}:
+        raise ValueError("order 只能是 asc 或 desc")
+    descending = order == "desc"
+    start, end = timewindow.parse_window(since, until)
+    escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    pattern = f"%{escaped}%"
+    filters = {"query": query, "order": order, "since": start, "until": end}
+    direction = "DESC" if descending else "ASC"
+    clauses = ["(title LIKE ? ESCAPE '!' OR coalesce(description,'') LIKE ? ESCAPE '!'"
+               " OR coalesce(url,'') LIKE ? ESCAPE '!')"]
+    params: list[Any] = [pattern, pattern, pattern]
+    window_clauses, window_params = timewindow.conditions("saved_at", start, end)
+    clauses.extend(window_clauses)
+    params.extend(window_params)
+    sql = (
+        "SELECT " + ",".join(FAVORITE_FIELDS) + " FROM favorites WHERE " + " AND ".join(clauses)
+        + f" ORDER BY saved_at {direction}, stable_id {direction} LIMIT ?"
+    )
+    return _page(
+        store_dir,
+        account_id,
+        "favorites_search",
+        filters,
+        cursor,
+        limit,
+        sql,
+        params,
+        lambda row: [row["saved_at"], row["stable_id"]],
+        lambda row: dict(row),
+        max_page_bytes,
+        descending=descending,
+    )
+
+
+@generation_reader
+def summarize(
+    store_dir: Path,
+    account_id: str,
+    since: str | int | None = None,
+    until: str | int | None = None,
+    *,
+    max_page_bytes: int = MAX_PAGE_BYTES,
+) -> dict[str, Any]:
+    """按时间窗聚合计数：只回数字，不回任何正文。
+
+    时间列固定为内部常量（messages.timestamp / articles.published_at /
+    sessions.last_timestamp / favorites.saved_at），contacts 没有时间列因此不参与区间统计。
+    """
+    if type(max_page_bytes) is not int or not 1 <= max_page_bytes <= MAX_PAGE_BYTES:
+        raise BudgetError("统计响应预算无效")
+    start, end = timewindow.parse_window(since, until)
+    generation, path, manifest = current_generation(store_dir, account_id)
+    connection = _connect(path / "index.sqlite.enc")
+    try:
+        message_clauses, message_params = timewindow.conditions("timestamp", start, end)
+        message_where = (" WHERE " + " AND ".join(message_clauses)) if message_clauses else ""
+        messages = connection.execute(
+            "SELECT count(*), count(DISTINCT conversation_id), count(DISTINCT sender_id) FROM messages"
+            + message_where, message_params
+        ).fetchone()
+        article_clauses, article_params = timewindow.conditions("published_at", start, end)
+        # 文章表里混着系统通知（notifymessage）、群聊转发、openim 等条目，
+        # 它们的会话 id 不是 gh_ 开头；公众号口径只认 gh_ 前缀，其余单列计数。
+        official_clauses = article_clauses + ["account_name LIKE 'gh_%'"]
+        other_clauses = article_clauses + ["account_name NOT LIKE 'gh_%'"]
+        articles = connection.execute(
+            "SELECT count(*), count(DISTINCT account_name) FROM articles WHERE "
+            + " AND ".join(official_clauses), article_params
+        ).fetchone()
+        excluded = connection.execute(
+            "SELECT count(*) FROM articles WHERE " + " AND ".join(other_clauses), article_params
+        ).fetchone()[0]
+        session_clauses, session_params = timewindow.conditions("last_timestamp", start, end)
+        session_where = (" WHERE " + " AND ".join(session_clauses)) if session_clauses else ""
+        sessions = connection.execute(
+            "SELECT count(*) FROM sessions" + session_where, session_params
+        ).fetchone()
+        favorite_clauses, favorite_params = timewindow.conditions("saved_at", start, end)
+        favorite_where = (" WHERE " + " AND ".join(favorite_clauses)) if favorite_clauses else ""
+        favorites = connection.execute(
+            "SELECT count(*), count(DISTINCT kind) FROM favorites" + favorite_where, favorite_params
+        ).fetchone()
+        totals = connection.execute(
+            "SELECT (SELECT count(*) FROM messages),"
+            " (SELECT count(*) FROM articles WHERE account_name LIKE 'gh_%'),"
+            " (SELECT count(*) FROM sessions),"
+            " (SELECT count(*) FROM favorites)"
+        ).fetchone()
+    finally:
+        connection.close()
+    result: dict[str, Any] = {
+        "window": {
+            "since": start,
+            "until": end,
+            "since_iso": timewindow.iso(start),
+            "until_iso": timewindow.iso(end),
+        },
+        "messages": {"count": int(messages[0]), "conversations": int(messages[1]), "senders": int(messages[2])},
+        "articles": {"count": int(articles[0]), "accounts": int(articles[1]),
+                     "excluded_non_official": int(excluded)},
+        "sessions": {"active_in_window": int(sessions[0])},
+        "favorites": {"count": int(favorites[0]), "kinds": int(favorites[1])},
+        "indexed_totals": {"messages": int(totals[0]), "articles": int(totals[1]),
+                           "sessions": int(totals[2]), "favorites": int(totals[3])},
+        "time_fields": {"messages": "timestamp", "articles": "published_at",
+                        "sessions": "last_timestamp", "favorites": "saved_at"},
+        "scope": "indexed_only",
+        "generation": generation,
+        "snapshot_status": str(manifest.get("status", "partial")),
+    }
+    if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > max_page_bytes:
+        raise BudgetError("统计结果超过响应预算")
+    return result
+
+
+@generation_reader
+def get_article(store_dir: Path, account_id: str, stable_id: str, *,
+                max_response_bytes: int = MAX_PAGE_BYTES,
+                max_content_bytes: int = 240_000) -> dict[str, Any]:
+    if (type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_PAGE_BYTES
+            or type(max_content_bytes) is not int or not 1 <= max_content_bytes <= MAX_PAGE_BYTES):
+        raise BudgetError("文章响应预算无效")
+    generation, path, manifest = current_generation(store_dir, account_id)
+    connection = _connect(path / "index.sqlite.enc")
+    fields = ("stable_id", "account_id", "generation", "source", "title", "account_name", "published_at", "url")
+    text_fields = tuple(field for field in fields if field != "published_at")
+    try:
+        lengths = connection.execute(
+            "SELECT " + ",".join(f"length(CAST(coalesce({field},'') AS BLOB))" for field in text_fields)
+            + ",length(CAST(content AS BLOB)) FROM articles WHERE stable_id=?", (stable_id,)
+        ).fetchone()
+        if lengths is None:
+            raise NotFoundError("没有找到本地文章索引")
+        if sum(lengths[:-1]) > max_response_bytes:
+            raise BudgetError("文章非正文元数据超过响应预算")
+        content_size = lengths[-1]
+        allowance = min(max_content_bytes, max_response_bytes)
+        row = connection.execute(
+            "SELECT " + ",".join(fields) + ",substr(CAST(content AS BLOB),1,?) AS content FROM articles WHERE stable_id=?",
+            (allowance, stable_id),
+        ).fetchone()
+    finally:
+        connection.close()
+    result = dict(row)
+    if isinstance(result["content"], bytes):
+        result["content"] = result["content"].decode("utf-8", errors="ignore")
+    result["content_untrusted"] = True
+    result["body_status"] = "available_local" if content_size else "missing_local_body"
+    result["network_fetch"] = "disabled"
+    result["generation"] = generation
+    result["snapshot_status"] = manifest.get("status", "partial")
+
+    def response_size():
+        # ASCII转义及默认分隔符保守覆盖CLI和MCP的完整JSON结果。
+        return len(json.dumps(result, ensure_ascii=True).encode("utf-8"))
+
+    content = result["content"]
+    if content_size is not None and content_size > len((content or "").encode("utf-8")):
+        result["content_truncated"] = True
+    if response_size() <= max_response_bytes:
+        return result
+    if not isinstance(content, str):
+        raise BudgetError("文章非正文元数据超过响应预算")
+    result["content"] = ""
+    result["content_truncated"] = True
+    if response_size() > max_response_bytes:
+        raise BudgetError("文章非正文元数据超过响应预算")
+    low, high = 0, len(content)
+    while low < high:
+        middle = (low + high + 1) // 2
+        result["content"] = content[:middle]
+        if response_size() <= max_response_bytes:
+            low = middle
+        else:
+            high = middle - 1
+    result["content"] = content[:low]
+    return result
