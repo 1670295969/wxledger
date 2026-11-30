@@ -19,9 +19,17 @@ class TimeWindowTests(unittest.TestCase):
 
     def test_relative_offsets_are_measured_from_now(self):
         now = int(datetime.now().astimezone().timestamp())
-        self.assertAlmostEqual(timewindow.parse_point("7d"), now - 7 * 86400, delta=5)
-        self.assertAlmostEqual(timewindow.parse_point("24h"), now - 86400, delta=5)
-        self.assertAlmostEqual(timewindow.parse_point("30m"), now - 1800, delta=5)
+        # 相对偏移对齐到整分钟：同一分钟内的多次调用必须得到同一 epoch，
+        # 否则分页第二页算出的窗口漂移，游标会因筛选指纹失配被拒。
+        # 代价是最多 59 秒的截断误差，故容差取 60。
+        self.assertAlmostEqual(timewindow.parse_point("7d"), now - 7 * 86400, delta=60)
+        self.assertAlmostEqual(timewindow.parse_point("24h"), now - 86400, delta=60)
+        self.assertAlmostEqual(timewindow.parse_point("30m"), now - 1800, delta=60)
+
+    def test_relative_offsets_are_stable_within_the_same_minute(self):
+        self.assertEqual(timewindow.parse_point("7d"), timewindow.parse_point("7d"))
+        self.assertEqual(timewindow.parse_point("24h"), timewindow.parse_point("24h"))
+        self.assertEqual(timewindow.parse_point("7d") % 60, 0)
 
     def test_iso_and_epoch_inputs_are_accepted(self):
         self.assertEqual(timewindow.parse_point("1735689600"), 1735689600)

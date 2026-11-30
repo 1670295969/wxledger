@@ -66,7 +66,12 @@ def parse_point(value: str | int | None, *, name: str = "time") -> int | None:
             point = int(text)
         elif _RELATIVE.match(lowered):
             amount, unit = _RELATIVE.match(lowered).groups()
+            # 相对时间必须对齐到分钟再返回：`7d`/`24h` 若带上微秒，同一轮分页里
+            # 第二页算出的窗口比第一页早零点几秒，窗口进入筛选指纹后游标必然失配
+            # （实测第 2 页直接报 cursor 与筛选条件不匹配）。对齐后同一分钟内
+            # 多次调用得到同一 epoch，且对 1d 以上粒度最多偏 59 秒，无实际影响。
             point = int(_now().timestamp()) - int(amount) * _UNIT_SECONDS[unit]
+            point -= point % 60
         else:
             point = _parse_iso(text, name)
     else:

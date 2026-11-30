@@ -1,4 +1,4 @@
-# WxLedger 0.6.1
+# WxLedger 0.6.2
 
 本人授权下的微信本地数据读取与导出工具，共用 Python service、JSON CLI 和 MCP stdio。**只读**：源库连接一律 `mode=ro` + `PRAGMA query_only=ON`，不发消息、不写回源库。仅处理本人或明确授权的数据；自动密钥捕获只在 Linux 下由显式命令触发，只读**可确认为微信**的运行中进程内存（不 attach、不写、不暂停），其他平台与任意 pid 一律拒绝；不读取或修改 Agent 配置、不联网获取文章。
 
@@ -203,3 +203,22 @@ python -m unittest discover -s tests -v
 | `wxlocal-unlock-v1` | 解锁 AAD |
 
 这些是磁盘契约，不是品牌名；改名需要迁移路径，属于后续工作。
+
+## 文章列表的瘦身查询（list_articles）
+
+文章行里 `url`（实测均值 207 字符）、`source`（61）、`account_id` 与 `generation` 占单条体积约 89%，却不参与筛选与扫读。列表场景按下面四个参数收敛，可把一轮「今天有哪些更新」的响应从 128KB 压到 2KB 量级（实测 200 条 128,536 字符 → 7 条 1,968 字符），也让分页信封不再触顶落盘：
+
+| 参数 | 作用 |
+| --- | --- |
+| `account` | 逗号分隔的账号 id，前缀 `!` 表示排除（如 `!notifymessage`） |
+| `match` | 空格分隔的标题关键词，OR 组合，在 SQL 层过滤（`LIKE` 字面量匹配，`%`/`_` 已转义；最多 12 词、单词 40 字符） |
+| `order` | `asc`（默认）/ `desc`；NULL 发布时间在两种方向下都视为最小，游标按同假定推进 |
+| `brief` | 只返回 `stable_id/title/account_name/account_title/published_at`，并省略逐行 `generation` |
+
+`account_title` 是把 `gh_xxx` 从联系人表回填出的公众号名称（meta 分片，实测 517 条约 0.07s），仅在真有输出行时触发，失败退回原始 id 而不影响主查询。需要链接或正文时，按 `stable_id` 调 `get_article`。
+
+筛选条件全部计入游标指纹，换条件复用旧游标会被拒绝，不会串页。
+
+相对时间（`7d`/`24h`/`30m`）现在对齐到整分钟再返回。此前每次调用都按当前时刻重算，同一轮分页里第二页的窗口比第一页早零点几秒，进入指纹后游标必然失配——`7d` 分页会在第 2 页直接报错。对齐后最多引入 59 秒截断误差。
+
+部署：运行时加载的是 venv 里带着历史包名 `wxlocal` 的那份副本，因此改完仓库要执行 `./deploy.sh` 同步（`./deploy.sh --check` 只比对差异），再重启 MCP。

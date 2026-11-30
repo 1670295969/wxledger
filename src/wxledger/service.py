@@ -1023,10 +1023,15 @@ class WxLocalService:
 
     @secured
     def articles(self, account_id: str | None = None, limit: int | None = None, cursor: str | None = None,
-                 since: str | int | None = None, until: str | int | None = None):
-        account = self._account(account_id)
-        with self.security.scope(account.account_id, account.db_dir):
-            return jsonable(query_list_articles(self.store_dir, account.account_id, self._limit(limit), cursor, since=since, until=until, max_page_bytes=self.config.max_page_bytes))
+                 since: str | int | None = None, until: str | int | None = None,
+                 account: str | None = None, match: str | None = None,
+                 order: str = "asc", brief: bool = False):
+        account_row = self._account(account_id)
+        with self.security.scope(account_row.account_id, account_row.db_dir):
+            return jsonable(query_list_articles(self.store_dir, account_row.account_id, self._limit(limit), cursor,
+                                                since=since, until=until, account=account, match=match,
+                                                order=order, brief=brief,
+                                                max_page_bytes=self.config.max_page_bytes))
 
     @secured
     def favorites(self, account_id: str | None = None, limit: int | None = None, cursor: str | None = None,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wxledger"
-version = "0.6.0"
+version = "0.6.2"
 description = "WxLedger — 本人授权下的微信本地数据读取与导出工具（只读，CLI + MCP）"
 readme = "README.md"
 requires-python = ">=3.11"

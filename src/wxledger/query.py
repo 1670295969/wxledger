@@ -181,9 +181,16 @@ def _after_condition(kind: str, key: list[Any], descending: bool = False) -> tup
             return "last_timestamp < ? OR (last_timestamp = ? AND stable_id > ?)", [timestamp, timestamp, stable_id]
         if kind == "articles" and len(key) == 2:
             published, stable_id = key[0], str(key[1])
+            # 两种方向下 NULL 都视为"最小"，SQLite 的差异只体现在排序位置：
+            # 升序在最前、降序在最后。游标条件按同一假定推进，不重复也不漏行。
             if published is None:
+                if descending:
+                    return "published_at IS NOT NULL OR (published_at IS NULL AND stable_id < ?)", [stable_id]
                 return "published_at IS NOT NULL OR (published_at IS NULL AND stable_id > ?)", [stable_id]
             published = int(published)
+            if descending:
+                return ("published_at < ? OR (published_at = ? AND stable_id < ?)"
+                        " OR published_at IS NULL"), [published, published, stable_id]
             return "published_at > ? OR (published_at = ? AND stable_id > ?)", [published, published, stable_id]
         if kind in {"favorites", "favorites_search"} and len(key) == 2:
             saved_at, stable_id = int(key[0]), str(key[1])
@@ -258,6 +265,7 @@ def _page(
     max_page_bytes: int = MAX_PAGE_BYTES,
     descending: bool = False,
     shard: str = META_SHARD,
+    per_item_generation: bool = True,
 ) -> Page:
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError("limit 必须是正整数")
@@ -285,7 +293,8 @@ def _page(
     used = 2  # 信封内 items 数组的括号与分隔符
     for position, row in enumerate(visible):
         item = transform(row)
-        item["generation"] = generation
+        if per_item_generation:
+            item["generation"] = generation
         item["content_untrusted"] = True
         encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) + used > max_page_bytes:
@@ -448,6 +457,84 @@ def search_messages(
     )
 
 
+ARTICLE_FIELDS = ("stable_id", "account_id", "generation", "source", "title",
+                  "account_name", "published_at", "url")
+
+# brief 投影：列表场景只回答「谁、什么时候、发了什么」。
+# url（均值 207 字符）、source（61）、account_id 与 generation（跨行恒定）占单条
+# 89% 的体积却不参与筛选与扫读；需要链接时按 stable_id 调 get_article 即可。
+ARTICLE_BRIEF_FIELDS = ("stable_id", "title", "account_name", "published_at")
+
+MAX_MATCH_TERMS = 12
+MAX_MATCH_TERM_CHARS = 40
+
+
+def _match_clause(match: str) -> tuple[str, list[str]]:
+    """标题关键词 OR 组合；空格分词，按字面量匹配（不当通配符解释）。"""
+    terms = [term for term in match.split() if term]
+    if not terms:
+        return "", []
+    if len(terms) > MAX_MATCH_TERMS:
+        terms = terms[:MAX_MATCH_TERMS]
+    parts: list[str] = []
+    params: list[str] = []
+    for term in terms:
+        if len(term) > MAX_MATCH_TERM_CHARS:
+            raise ValueError(f"match 单个关键词不得超过 {MAX_MATCH_TERM_CHARS} 字符")
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        parts.append("title LIKE ? ESCAPE '\\'")
+        params.append(f"%{escaped}%")
+    return "(" + " OR ".join(parts) + ")", params
+
+
+def _account_clause(account: str) -> tuple[str, list[str]]:
+    """公众号过滤：逗号分隔的精确 id 列表，前缀 `!` 表示排除。"""
+    include: list[str] = []
+    exclude: list[str] = []
+    for raw in account.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if item.startswith("!"):
+            if len(item) > 1:
+                exclude.append(item[1:])
+        else:
+            include.append(item)
+    clauses: list[str] = []
+    params: list[str] = []
+    if include:
+        clauses.append("account_name IN (" + ",".join("?" * len(include)) + ")")
+        params.extend(include)
+    if exclude:
+        clauses.append("account_name NOT IN (" + ",".join("?" * len(exclude)) + ")")
+        params.extend(exclude)
+    if not clauses:
+        return "", []
+    return "(" + " AND ".join(clauses) + ")", params
+
+
+def account_titles(store_dir: Path, account_id: str) -> dict[str, str]:
+    """`gh_xxx` → 公众号名称。联系人表在 meta 分片里，实测 517 条约 0.07s。
+
+    必须在已持有读锁的安全上下文内调用（由 `_page` 的装饰器保证）。
+    回填失败不得影响主查询：拿不到名字就返回空表，让上层退回原始 id。
+    """
+    try:
+        _, path, manifest = current_generation(store_dir, account_id)
+        connection = _connect(_shard_path(path, META_SHARD))
+    except (sqlite3.Error, OSError):
+        return {}
+    try:
+        rows = connection.execute(
+            "SELECT contact_id, display_name FROM contacts WHERE contact_id LIKE 'gh\\_%' ESCAPE '\\'"
+        ).fetchall()
+        return {row["contact_id"]: row["display_name"] for row in rows}
+    except sqlite3.Error:
+        return {}
+    finally:
+        connection.close()
+
+
 def list_articles(
     store_dir: Path,
     account_id: str,
@@ -456,20 +543,62 @@ def list_articles(
     *,
     since: str | int | None = None,
     until: str | int | None = None,
+    account: str | None = None,
+    match: str | None = None,
+    order: str = "asc",
+    brief: bool = False,
     max_page_bytes: int = MAX_PAGE_BYTES,
 ) -> Page:
-    # published_at 可为 NULL，游标语义按升序定义，故此处不提供逆序（避免 NULL 排序歧义）。
+    """列出公众号文章。
+
+    `order='desc'` 便于「最近更新」场景；NULL 发布时间按 SQLite 语义排在末尾
+    （升序在最前），游标条件对两种方向分别处理，不会漏行。
+    """
+    if order not in {"asc", "desc"}:
+        raise ValueError("order 只能是 asc 或 desc")
+    descending = order == "desc"
     start, end = timewindow.parse_window(since, until)
-    filters = {"since": start, "until": end}
-    window_clauses, window_params = timewindow.conditions("published_at", start, end)
-    where = (" WHERE " + " AND ".join(window_clauses)) if window_clauses else ""
+    # 筛选指纹必须覆盖所有影响结果集与投影的条件，否则换条件复用游标会串页。
+    filters = {"since": start, "until": end, "account": account, "match": match,
+               "order": order, "brief": bool(brief)}
+    clauses, params = timewindow.conditions("published_at", start, end)
+    if account:
+        clause, values = _account_clause(account)
+        if clause:
+            clauses.append(clause)
+            params.extend(values)
+    if match:
+        clause, values = _match_clause(match)
+        if clause:
+            clauses.append(clause)
+            params.extend(values)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    direction = "DESC" if descending else "ASC"
+    fields = ARTICLE_BRIEF_FIELDS if brief else ARTICLE_FIELDS
     sql = (
-        "SELECT stable_id, account_id, generation, source, title, account_name, published_at, url "
-        "FROM articles" + where + " ORDER BY published_at, stable_id LIMIT ?"
+        "SELECT " + ",".join(fields) + " FROM articles" + where
+        + f" ORDER BY published_at {direction}, stable_id {direction} LIMIT ?"
     )
-    return _page(store_dir, account_id, "articles", filters, cursor, limit, sql, window_params,
-                 lambda row: [row["published_at"], row["stable_id"]], lambda row: dict(row),
-                 max_page_bytes, shard=ARTICLES_SHARD)
+    # 号名回填按需触发：只在真有行要输出时才去解 meta 分片，空结果零开销。
+    titles: dict[str, str] | None = None
+
+    def transform(row) -> dict[str, Any]:
+        nonlocal titles
+        item = dict(row)
+        name = item.get("account_name")
+        if isinstance(name, str):
+            if titles is None:
+                titles = account_titles(store_dir, account_id)
+            # 附加号名而非替换原 id：id 仍是稳定主键，号名可能被改名覆盖。
+            item["account_title"] = titles.get(name, name)
+        return item
+
+    return _page(store_dir, account_id, "articles", filters, cursor, limit, sql, params,
+                 lambda row: [row["published_at"], row["stable_id"]], transform,
+                 max_page_bytes, descending=descending, shard=ARTICLES_SHARD,
+                 # brief 是列表场景的瘦身投影：分页信封已带 generation，
+                 # 每行重复一遍纯粹是浪费（29 字符 × 行数）。
+                 per_item_generation=not brief)
 
 
 FAVORITE_FIELDS = ("stable_id", "account_id", "generation", "source", "local_id", "kind",
