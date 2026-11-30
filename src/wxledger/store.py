@@ -213,11 +213,12 @@ class GenerationWriter:
                         continue
                     root = path.lstat()
                     safe = stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid() and stat.S_IMODE(root.st_mode) == 0o700
-                    # 已发布 generation 只允许这些固定文件/目录（meta 投影为可选，兼容旧代）；
-                    # 异常内容绝不递归删除。
+                    # 已发布 generation 只允许这些固定文件/目录（meta 投影与消息分片为可选，
+                    # 兼容旧代）；异常内容绝不递归删除。
                     names = {entry.name for entry in path.iterdir()}
-                    if not {"data", "index.sqlite.enc", "manifest.json.enc"} <= names <= {
-                            "data", "index.sqlite.enc", "meta.sqlite.enc", "manifest.json.enc"}:
+                    if not {"data", "index.sqlite.enc", "manifest.json.enc"} <= names:
+                        continue
+                    if not all(name == "data" or is_generation_file(name) for name in names):
                         continue
                     for item in path.iterdir():
                         info = item.lstat()
@@ -290,14 +291,29 @@ def _load_json(path: Path, max_bytes: int) -> dict[str, Any]:
     return value
 
 
+_GENERATION_FILES = frozenset({"index.sqlite.enc", "meta.sqlite.enc", "manifest.json.enc"})
+# 消息正文分片属派生投影，数量随配置变化，因此按命名规则识别而不是列白名单。
+_MESSAGE_SHARD_FILE = re.compile(r"messages-\d{3,}\.sqlite\.enc\Z")
+
+
+def is_generation_file(name: str) -> bool:
+    """代目录里允许出现的普通文件；其它内容一律视为异常，绝不递归删除。"""
+    return name in _GENERATION_FILES or bool(_MESSAGE_SHARD_FILE.match(name))
+
+
 def _check_index(directory: Path) -> None:
-    for name in ("index.sqlite.enc", "meta.sqlite.enc"):
-        check_private_file(directory / name, missing_ok=True)
-        # Published indexes are immutable. SQLite can look up these sidecars on open.
-        for suffix in ("-journal", "-wal", "-shm"):
-            sidecar = checked_path(directory / f"{name}{suffix}")
-            if sidecar.exists():
-                raise SnapshotError(f"已发布索引存在意外 sidecar: {sidecar.name}")
+    """已发布代只允许固定文件与消息分片。
+
+    任何其它内容（`-wal`/`-shm`/`-journal` sidecar、未知文件、符号链接）都必须
+    失败关闭：这些既是篡改信号，也会让 SQLite 打开时读到非预期状态。
+    """
+    for entry in directory.iterdir():
+        if entry.name == "data":
+            continue
+        # 先做路径边界与所有权校验：悬空/越界链接要抛边界错误，而不是被当成未知文件。
+        check_private_file(entry, missing_ok=True)
+        if not is_generation_file(entry.name):
+            raise SnapshotError(f"已发布代存在意外内容: {entry.name}")
 
 
 def _file_version(info):

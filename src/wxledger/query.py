@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from .errors import BudgetError, CursorError, NotFoundError
 from .models import Page
+from .parse import message_shard, message_shard_name
 from .policy import check_private_file
 from .store import current_generation, open_generation, generation_reader
 from . import timewindow
@@ -35,6 +36,7 @@ def _connect(index_path: Path) -> sqlite3.Connection:
 
 META_SHARD = "meta"
 FULL_SHARD = "index"
+MESSAGES_SHARD = "messages"
 
 
 def _shard_path(generation_path: Path, shard: str) -> Path:
@@ -50,6 +52,30 @@ def _shard_path(generation_path: Path, shard: str) -> Path:
     elif shard != FULL_SHARD:
         raise ValueError("未知索引分片")
     return generation_path / "index.sqlite.enc"
+
+
+def _shard_paths(generation_path: Path, manifest: dict[str, Any], shard: str,
+                 conversation_id: str | None = None) -> list[Path]:
+    """把逻辑分片解析成实际文件列表。
+
+    消息分片是按会话哈希切开的多个小库：按会话查询只解 1 片，跨会话/检索逐片解
+    再归并。任一分片缺失即整体回退全量索引（保持旧代可读）；但若分片存在却解密
+    失败，绝不静默换全量——那会掩盖篡改，也会把内存打回 2.5GB。
+    """
+    if shard != MESSAGES_SHARD:
+        return [_shard_path(generation_path, shard)]
+    spec = manifest.get("message_shards")
+    count = spec.get("count") if isinstance(spec, dict) else None
+    if not isinstance(count, int) or count < 2:
+        return [generation_path / "index.sqlite.enc"]
+    paths = [generation_path / message_shard_name(index) for index in range(count)]
+    if not all(path.is_file() for path in paths):
+        return [generation_path / "index.sqlite.enc"]
+    if conversation_id is not None:
+        target = paths[message_shard(conversation_id, count)]
+        if target.is_file():
+            return [target]
+    return paths
 
 
 def _filters_hash(filters: dict[str, Any]) -> str:
@@ -147,6 +173,24 @@ def _page_bytes(items: list[dict[str, Any]], generation: str, status: str, curso
     return len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
 
 
+def _merge_rows(paths: list[Path], sql: str, params: list[Any], limit: int,
+                key_from_row, descending: bool) -> list[dict[str, Any]]:
+    """逐片解密后归并，内存峰值只与单分片相关，不随全库增长。
+
+    每片各取 ``limit+1`` 行足以覆盖全局前 ``limit+1``：某一片在全局前 N 名里
+    的占比不可能超过 N。行在连接关闭前转成 dict，避免跨连接持有 Row 对象。
+    """
+    collected: list[dict[str, Any]] = []
+    for path in paths:
+        connection = _connect(path)
+        try:
+            collected.extend(dict(row) for row in connection.execute(sql, params))
+        finally:
+            connection.close()
+    collected.sort(key=key_from_row, reverse=descending)
+    return collected[: limit + 1]
+
+
 @generation_reader
 def _page(
     store_dir: Path,
@@ -172,11 +216,15 @@ def _page(
         sql, cursor_params = _apply_cursor(sql, kind, cursor_value["key"], descending)
         params.extend(cursor_params)
     params.append(limit + 1)
-    connection = _connect(_shard_path(path, shard))
-    try:
-        rows = connection.execute(sql, params).fetchall()
-    finally:
-        connection.close()
+    paths = _shard_paths(path, manifest, shard, conversation_id=filters.get("conversation_id"))
+    if len(paths) == 1:
+        connection = _connect(paths[0])
+        try:
+            rows = connection.execute(sql, params).fetchall()
+        finally:
+            connection.close()
+    else:
+        rows = _merge_rows(paths, sql, params, limit, key_from_row, descending)
     status = str(manifest.get("status", "partial"))
     has_more = len(rows) > limit
     visible = rows[:limit]
@@ -295,7 +343,7 @@ def get_messages(
         lambda row: dict(row),
         max_page_bytes,
         descending=descending,
-        shard=FULL_SHARD,
+        shard=MESSAGES_SHARD,
     )
 
 
@@ -344,7 +392,7 @@ def search_messages(
         lambda row: dict(row),
         max_page_bytes,
         descending=descending,
-        shard=FULL_SHARD,
+        shard=MESSAGES_SHARD,
     )
 
 

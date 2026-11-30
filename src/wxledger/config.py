@@ -45,6 +45,10 @@ class RuntimeConfig:
     retention_enabled: bool = False
     retention_keep_generations: int = 3
     retention_grace_seconds: float = 86400.0
+    # 消息正文分片数：0/1 表示不分片（查询退化为整库解密）。
+    # 分片是按会话哈希切分的派生投影，跨片查询逐片解密后归并，
+    # 单次查询内存只与「单分片大小」相关，不随全库增长。
+    message_shards: int = 16
 
     def __post_init__(self):
         for field in fields(self):
@@ -90,7 +94,7 @@ _RANGES = {
     "watch_content_check_seconds": (0.05, 604800), "watch_retry_count": (0, 100),
     "watch_backoff_seconds": (0.05, 86400), "watch_max_backoff_seconds": (0.05, 86400),
     "watch_max_cycles": (0, 10_000_000), "retention_keep_generations": (1, 10000),
-    "retention_grace_seconds": (0, 315360000),
+    "retention_grace_seconds": (0, 315360000), "message_shards": (0, 256),
 }
 
 

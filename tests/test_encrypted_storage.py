@@ -51,6 +51,17 @@ class EncryptedStorageTests(unittest.TestCase):
         self.service = synthetic_service(self.config)
         self.service.import_key_prompt(self.account, "message.db", "passphrase", self.markers[-1])
 
+    def _seed_messages(self, count: int, conversations: int = 7) -> None:
+        """往加密源库追加消息，用于验证跨分片归并与分页。"""
+        import sqlcipher3
+        with contextlib.closing(sqlcipher3.connect(self.database)) as connection:
+            connection.execute("PRAGMA key = '" + self.markers[-1] + "'")
+            connection.executemany(
+                "INSERT INTO wxlocal_messages VALUES (?,?,?,?,?)",
+                [(f"m{index}", f"conv{index % conversations}", "sender", 1000 + index,
+                  f"body-{index:03d}") for index in range(count)])
+            connection.commit()
+
     def test_entire_store_contains_no_plaintext_including_manifest_current_keys_and_sidecars(self):
         result = self.service.refresh()
         self.assertEqual(result["status"], "complete")
@@ -236,48 +247,151 @@ class EncryptedStorageTests(unittest.TestCase):
         finally:
             meta_path.write_bytes(original)
 
+    def test_message_shards_match_full_index_across_shards_and_pages(self):
+        """跨片归并、游标续页、会话过滤、检索四条路径都必须与全量索引结果一致。"""
+        self._seed_messages(60)
+        result = self.service.refresh()
+        self.assertEqual(result["status"], "complete")
+        with self.service.security.activate():
+            _, path, manifest = current_generation(self.config.store_dir, self.account)
+        spec = manifest["message_shards"]
+        self.assertEqual(spec["count"], self.config.message_shards)
+        self.assertEqual(sum(spec["records"]), manifest["coverage"]["records"]["messages"])
+        index = encrypted_connection(path / "index.sqlite.enc")
+        try:
+            expected = [tuple(row) for row in index.execute(
+                "SELECT stable_id, conversation_id, content FROM messages "
+                "ORDER BY timestamp DESC, stable_id DESC")]
+        finally:
+            index.close()
+        collected, cursor, pages = [], None, 0
+        while True:
+            page = self.service.messages(limit=7, cursor=cursor, order="desc")
+            collected.extend((item["stable_id"], item["conversation_id"], item["content"])
+                             for item in page["items"])
+            pages += 1
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        self.assertEqual(collected, expected)
+        self.assertGreater(pages, 1)
+        target = "conv3"
+        conversation_rows = [(item["stable_id"], item["conversation_id"], item["content"])
+                             for item in self.service.messages(
+                                 conversation_id=target, limit=50, order="desc")["items"]]
+        self.assertEqual(conversation_rows, [row for row in expected if row[1] == target])
+        hits = [item["stable_id"] for item in self.service.search(
+            "body-01", limit=50, order="desc")["items"]]
+        self.assertEqual(hits, [row[0] for row in expected if "body-01" in row[2]])
+
+    def test_conversation_query_decrypts_a_single_shard(self):
+        """按会话查询只应解密一个分片：这是分片带来的实际内存收益。"""
+        self._seed_messages(60)
+        self.service.refresh()
+        from wxledger import query as query_module
+        real = query_module._connect
+        seen: list[str] = []
+
+        def spy(index_path):
+            seen.append(Path(index_path).name)
+            return real(index_path)
+
+        with mock.patch.object(query_module, "_connect", side_effect=spy):
+            page = self.service.messages(conversation_id="conv3", limit=5)
+        self.assertTrue(page["items"])
+        self.assertEqual(len(seen), 1)
+        self.assertRegex(seen[0], r"^messages-\d{3}\.sqlite\.enc$")
+
+    def test_missing_message_shard_falls_back_to_full_index(self):
+        """任一分片缺失即整体回退全量索引，结果不变（兼容旧代与断片现场）。"""
+        self._seed_messages(60)
+        self.service.refresh()
+        before = [(item["stable_id"], item["content"]) for item in self.service.messages(
+            limit=80, order="desc")["items"]]
+        with self.service.security.activate():
+            path = current_generation(self.config.store_dir, self.account)[1]
+        shard = path / "messages-000.sqlite.enc"
+        original = shard.read_bytes()
+        shard.unlink()
+        try:
+            after = [(item["stable_id"], item["content"]) for item in self.service.messages(
+                limit=80, order="desc")["items"]]
+            self.assertEqual(after, before)
+        finally:
+            shard.write_bytes(original)
+
+    def test_message_shard_count_change_forces_rebuild(self):
+        """分片数是布局身份的一部分：改配置必须全量重建，否则会读到旧分片数。"""
+        self.service.refresh()
+        with self.service.security.activate():
+            first = current_generation(self.config.store_dir, self.account)[1]
+        fewer = synthetic_service(replace(self.config, message_shards=4))
+        result = fewer.refresh()
+        self.assertEqual(result["sync"]["strategy"], "full")
+        with fewer.security.activate():
+            second = current_generation(self.config.store_dir, self.account)[1]
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(list(second.glob("messages-*.sqlite.enc"))), 4)
+        self.assertEqual(fewer.messages(limit=5)["items"][0]["content"], self.markers[1])
+
     def test_index_and_manifest_corruption_never_return_partial_data_or_rebuild(self):
         result = self.service.refresh()
         manifest = Path(result["manifest"])
-        index = manifest.parent / "index.sqlite.enc"
-        for path in (manifest, index):
+        generation = manifest.parent
+        # 分片后每个密文只影响读它的入口：manifest 影响全部查询，meta 影响元数据类
+        # 查询，消息分片影响消息/检索，全量索引只被 refresh 的增量复用校验读取。
+        cases = (
+            (manifest, self.service.messages),
+            (generation / "meta.sqlite.enc", self.service.articles),
+            (generation / "messages-000.sqlite.enc", self.service.messages),
+            (generation / "index.sqlite.enc", self.service.refresh),
+        )
+        for path, operation in cases:
             with self.subTest(path=path.name):
                 original = path.read_bytes()
                 corrupted = original[:-1] + bytes([original[-1] ^ 1])
                 path.write_bytes(corrupted)
                 try:
-                    for operation in (self.service.messages, self.service.refresh):
-                        with self.assertRaises((DecryptError, SnapshotError)):
-                            operation()
+                    with self.assertRaises((DecryptError, SnapshotError)):
+                        operation()
                     self.assertEqual(path.read_bytes(), corrupted)
                 finally:
                     path.write_bytes(original)
 
     def test_generation_and_key_ciphertexts_cannot_be_replayed_to_other_paths(self):
         initial = self.service.refresh()
-        first_manifest = Path(initial["manifest"])
-        first_index = first_manifest.parent / "index.sqlite.enc"
+        first = Path(initial["manifest"]).parent
         second_service = synthetic_service(replace(self.config, sync_strategy="full"))
-        next_result = second_service.refresh()
-        second_manifest = Path(next_result["manifest"])
-        second_index = second_manifest.parent / "index.sqlite.enc"
-        for source, target in ((first_manifest, second_manifest), (first_index, second_index)):
+        second = Path(second_service.refresh()["manifest"]).parent
+        # AAD 是含 generation 的相对路径，所以每一个可查询密文都不能跨代顶替。
+        # 全量索引已不是查询入口，它的替换由增量复用的摘要校验拦截（见
+        # test_index_and_manifest_corruption_never_return_partial_data_or_rebuild）。
+        pairs = (
+            (first / "manifest.json.enc", second / "manifest.json.enc", second_service.messages),
+            (first / "meta.sqlite.enc", second / "meta.sqlite.enc", second_service.articles),
+            (first / "messages-000.sqlite.enc", second / "messages-000.sqlite.enc",
+             second_service.messages),
+        )
+        for source, target, operation in pairs:
             with self.subTest(path=target.name):
                 original = target.read_bytes()
                 target.write_bytes(source.read_bytes())
                 try:
                     with self.assertRaises((DecryptError, SnapshotError)):
-                        second_service.messages()
+                        operation()
                 finally:
                     target.write_bytes(original)
+        # 用密钥密文顶替清单同样必须失败关闭。
         key = next((self.config.store_dir / "keys" / account_hash(self.account)).glob("*.enc"))
-        original = second_index.read_bytes()
-        second_index.write_bytes(key.read_bytes())
+        second_manifest = second / "manifest.json.enc"
+        original = second_manifest.read_bytes()
+        second_manifest.write_bytes(key.read_bytes())
         try:
             with self.assertRaises((DecryptError, SnapshotError)):
                 second_service.messages()
         finally:
-            second_index.write_bytes(original)
+            second_manifest.write_bytes(original)
+        assert_no_plaintext(self, self.config.store_dir, self.markers)
         assert_no_plaintext(self, self.config.store_dir, self.markers)
 
     def test_plaintext_export_requires_per_call_authorization_not_configuration(self):

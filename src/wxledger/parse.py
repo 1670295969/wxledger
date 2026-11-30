@@ -38,6 +38,31 @@ META_SCHEMA = (
     "CREATE INDEX message_index_order ON message_index(timestamp, stable_id);"
     "PRAGMA user_version = 1;"
 )
+
+# --- 派生消息正文分片（messages-NNN.sqlite.enc） ---------------------------
+# meta 投影把「查文章」降到 385MB，但消息与搜索仍要整库解密 1.24GB（峰值 2.58GB）。
+# 把 messages 按会话哈希切成 K 份独立密文：按会话查询只解 1 片，跨会话/全文检索
+# 逐片解密后归并。与 meta 一样是**派生投影**，每次刷新重建、不参与增量判定，
+# 全量索引仍是唯一事实来源；缺分片时查询回退全量索引。
+MESSAGES_FORMAT = "wxlocal.messages-shards.v1"
+MESSAGES_COLUMNS = ("stable_id", "account_id", "generation", "source",
+                    "conversation_id", "sender_id", "timestamp", "content")
+MESSAGES_SCHEMA = (
+    "CREATE TABLE messages (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, timestamp INTEGER NOT NULL, content TEXT NOT NULL);"
+    "PRAGMA user_version = 1;"
+)
+
+
+def message_shard_name(index: int) -> str:
+    return f"messages-{index:03d}.sqlite.enc"
+
+
+def message_shard(conversation_id: str, count: int) -> int:
+    """会话 → 分片号。构建与查询必须用同一算法，否则按会话查询会找不到行。"""
+    if count < 1:
+        raise ValueError("分片数必须为正整数")
+    digest = hashlib.sha256(conversation_id.encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") % count
 FIXTURE_SCHEMA_ID = "wxlocal.synthetic-fixture.v1"
 TABLES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "wxlocal_messages": (
@@ -430,6 +455,59 @@ def build_meta_index(index: sqlite3.Connection) -> sqlite3.Connection:
     except BaseException:
         meta.close()
         raise
+
+
+def validate_messages_shard(connection: sqlite3.Connection) -> int:
+    """分片必须是完整的 messages 表，且不得夹带其它表。"""
+    if connection.execute("PRAGMA user_version").fetchone() != (1,):
+        raise SchemaError("消息分片版本无效")
+    names = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+    if names != {"messages"}:
+        raise SchemaError("消息分片表集合无效")
+    if tuple(row[1] for row in connection.execute("PRAGMA table_info(messages)")) != MESSAGES_COLUMNS:
+        raise SchemaError("消息分片列结构无效")
+    if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise SchemaError("消息分片未通过 integrity_check")
+    return int(connection.execute("SELECT count(*) FROM messages").fetchone()[0])
+
+
+def build_message_shards(index: sqlite3.Connection, count: int, emit) -> list[int]:
+    """按会话哈希逐桶构建消息分片；``emit(分片号, 内存连接)`` 负责加密落盘。
+
+    逐桶构建是有意的：每轮只有一个分片驻留内存，构建期峰值只与单分片相关，
+    而不是把 1GB 正文同时摊成 K 份。代价是全表被扫 K 遍（内存库顺序扫）。
+    """
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        raise ValueError("分片数必须为正整数")
+    if any(row[2] for row in index.execute("PRAGMA database_list")):
+        raise PermissionProblem("源索引必须位于内存")
+    columns = ",".join(MESSAGES_COLUMNS)
+    insert = f"INSERT INTO messages VALUES ({','.join('?' for _ in MESSAGES_COLUMNS)})"
+    counts: list[int] = []
+    for shard in range(count):
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA secure_delete=ON")
+            connection.executescript(MESSAGES_SCHEMA)
+            cursor = index.execute(f"SELECT {columns} FROM messages")
+            while True:
+                batch = cursor.fetchmany(8192)
+                if not batch:
+                    break
+                rows = [row for row in batch if message_shard(row[4], count) == shard]
+                if rows:
+                    connection.executemany(insert, rows)
+            connection.commit()
+            counts.append(validate_messages_shard(connection))
+            emit(shard, connection)
+        finally:
+            connection.close()
+    total = int(index.execute("SELECT count(*) FROM messages").fetchone()[0])
+    if sum(counts) != total:
+        raise SchemaError("消息分片记录总数与全量索引不一致")
+    return counts
 
 
 def validate_meta_index(meta: sqlite3.Connection, totals: dict[str, int]) -> dict[str, int]:

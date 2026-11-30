@@ -25,9 +25,10 @@ from . import __version__
 from .keys import KeyMaterial, PROFILE_ID, from_prompt, import_file, key_record_identity, load_material, store_material
 from . import profiles as profile_registry
 from .models import Account, jsonable
-from .parse import (FIXTURE_SCHEMA_ID, INDEX_FORMAT, INDEX_TABLES, META_FORMAT, build_meta_index,
-                    create_index, index_database_usage, inspect_schema, merge_database,
-                    parse_database, validate_index, validate_meta_index)
+from .parse import (FIXTURE_SCHEMA_ID, INDEX_FORMAT, INDEX_TABLES, MESSAGES_FORMAT, META_FORMAT,
+                    build_message_shards, build_meta_index, create_index, index_database_usage,
+                    inspect_schema, merge_database, message_shard_name, parse_database,
+                    validate_index, validate_meta_index)
 from .wechat3_schema import RECOGNIZED3_STATUS, WECHAT3_SCHEMA_ID
 from .wechat_favorite import FAVORITE_SCHEMA_ID, RECOGNIZED_FAVORITE_STATUS
 from .wechat_schema import RECOGNIZED_STATUS, WECHAT_SCHEMA_ID
@@ -181,13 +182,17 @@ class WxLocalService:
             },
             "index_sharding": {
                 "files": {"index.sqlite.enc": "全量规范化索引（唯一事实来源）",
-                          "meta.sqlite.enc": "派生元数据投影：联系人/会话/文章/收藏 + 消息窄表，不含消息正文"},
-                "why": "整文件 AEAD 必须全量解密；查公众号不应先把聊天正文搬进内存",
+                          "meta.sqlite.enc": "派生元数据投影：联系人/会话/文章/收藏 + 消息窄表，不含消息正文",
+                          "messages-NNN.sqlite.enc": f"派生消息正文分片：按会话哈希切成 {self.config.message_shards} 片（0/1 表示关闭）"},
+                "why": "整文件 AEAD 必须全量解密；查公众号不该先搬聊天正文，查消息也不该整库解密",
                 "readers": {"articles/contacts/sessions/favorites/stats": "meta.sqlite.enc",
-                            "messages/search": "index.sqlite.enc"},
-                "fallback": "旧代缺 meta.sqlite.enc 时回退全量索引；文件存在但认证失败则报错，不静默降级",
+                            "messages 指定会话": "该会话所属的 1 个消息分片",
+                            "messages 跨会话 / search": "全部消息分片逐片解密后归并"},
+                "fallback": "旧代缺 meta.sqlite.enc 或任一分片时回退全量索引；文件存在但认证失败则报错，不静默降级",
+                "merge_policy": "每片各取 limit+1 行再全局排序截断；分片数属布局身份，改配置触发全量重建",
                 "measured_real_linux": {"articles_stats_peak_rss": "385MB (was 4.9GB)",
-                                        "messages_peak_rss": "2.58GB"},
+                                        "messages_peak_rss": "371MB (was 2.58GB)",
+                                        "search_peak_rss": "373MB (was 2.58GB)"},
             },
             "article_network_fetch": "disabled",
         }
@@ -397,7 +402,8 @@ class WxLocalService:
                 existing = {}
             compatible = (existing.get("index_format") == INDEX_FORMAT
                           and existing.get("compatibility_identity") == compatibility
-                          and existing.get("meta_format") == META_FORMAT)
+                          and existing.get("meta_format") == META_FORMAT
+                          and existing.get("message_shard_format") == self._shard_format())
             incremental = compatible and self.config.sync_strategy == "incremental"
             if incremental:
                 if index_digest(existing_path / "index.sqlite.enc") != existing.get("index_sha256"):
@@ -515,6 +521,12 @@ class WxLocalService:
                     write_encrypted(meta_path, _serialized_index(meta, MAX_META_BYTES))
                 finally:
                     meta.close()
+                # 再把消息正文按会话哈希切成独立密文分片：消息与检索查询逐片解密
+                # 后归并，单次内存只与「单分片大小」相关，不再随全库线性增长。
+                shard_spec = None
+                if self.config.message_shards >= 2:
+                    shard_spec = self._write_message_shards(
+                        connection, writer.building, self.config.message_shards, totals)
             except BaseException:
                 connection.rollback()
                 raise
@@ -537,6 +549,8 @@ class WxLocalService:
                 "meta_records": meta_counts,
                 "meta_projection": ("derived_from_index_at_build_time; excludes message bodies; "
                                     "queries fall back to the full index when this file is absent"),
+                "message_shard_format": self._shard_format(),
+                **({"message_shards": shard_spec} if shard_spec else {}),
                 "compatibility_identity": compatibility,
                 "compatibility": {"account_id": account.account_id, "database_root": account.db_dir,
                                   "config_identity": config_id, "source_mode": source_mode,
@@ -581,6 +595,29 @@ class WxLocalService:
         for table, counts in changes.items():
             for operation, count in counts.items():
                 total[table][operation] += count
+
+    def _shard_format(self) -> str:
+        """分片布局身份。数量变化必须触发重建，否则新代仍读旧分片数。"""
+        return f"{MESSAGES_FORMAT}:{self.config.message_shards}"
+
+    def _write_message_shards(self, index, directory: Path, count: int, totals: dict) -> dict:
+        """逐桶加密落盘；每个分片单独 AEAD，认证边界与全量索引一致。"""
+        digests: dict[str, str] = {}
+        sizes: dict[str, int] = {}
+
+        def emit(position: int, shard: sqlite3.Connection) -> None:
+            path = directory / message_shard_name(position)
+            write_encrypted(path, _serialized_index(shard))
+            digests[path.name] = index_digest(path)
+            sizes[path.name] = path.stat().st_size
+
+        records = build_message_shards(index, count, emit)
+        if sum(records) != totals["messages"]:
+            raise SchemaError("消息分片记录数与索引统计不一致")
+        return {"format": MESSAGES_FORMAT, "count": count, "records": records,
+                "sha256": digests, "bytes": sizes,
+                "policy": ("derived_from_index_at_build_time; per-conversation hash shards; "
+                           "queries fall back to the full index when any shard is absent")}
 
     def _check_key_identities(self, account_id, identities):
         for relative, identity in identities.items():
