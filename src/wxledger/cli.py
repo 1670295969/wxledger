@@ -89,9 +89,13 @@ def _parser() -> argparse.ArgumentParser:
 
     refresh = subparsers.add_parser("refresh", aliases=["import-snapshot"])
     _scope(refresh, True)
+    refresh.add_argument("--snapshot", action="store_true", default=False,
+                         help="先冻结活动源的一致性副本再刷新；微信保持运行也可更新")
 
-    watcher = subparsers.add_parser("watch", help="只监测已停写 offline/staged 静态输入，不保证在线一致性")
+    watcher = subparsers.add_parser("watch", help="监控授权源；配合 --snapshot 可在源持续写入时安全刷新")
     _scope(watcher, True)
+    watcher.add_argument("--snapshot", action="store_true", default=False,
+                         help="每轮刷新前先冻结活动源的一致性副本")
     watcher.add_argument("--once", action="store_true")
     for name in ("poll-seconds", "debounce-seconds", "min-interval-seconds", "content-check-seconds",
                  "backoff-seconds", "max-backoff-seconds"):
@@ -192,7 +196,7 @@ def _run(args: argparse.Namespace) -> Any:
     if hasattr(args, "source_mode"):
         args.source_mode = service.config.source_mode
     if args.command == "watch":
-        return watch(service, once=args.once,
+        return watch(service, once=args.once, snapshot=args.snapshot,
                      emit=lambda event: print(json.dumps(event, ensure_ascii=False, sort_keys=True), flush=True))
     if args.command == "status":
         return service.status()
@@ -232,7 +236,7 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "schema":
         return service.inspect_schema(args.account, args.source_mode)
     if args.command in {"refresh", "import-snapshot"}:
-        return service.refresh(args.account, args.source_mode)
+        return service.refresh(args.account, args.source_mode, snapshot=args.snapshot)
     if args.command == "contacts":
         return service.contacts(args.account, args.limit, args.cursor)
     if args.command == "sessions":

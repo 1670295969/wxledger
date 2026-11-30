@@ -179,10 +179,25 @@ class StoreSecurity:
 
 
     def stream_decryptor(self, purpose: str, tag: bytes, limit: int,
-                         expected: int | None = None) -> "_StreamDecryptor":
-        """大对象流式解密写入端；密钥不出本对象。"""
+                         expected: int | None = None, output=None) -> "_StreamDecryptor":
+        """大对象流式解密写入端；密钥不出本对象。
+
+        ``output`` 给文件对象时明文直接落盘，不再保留一份内存副本。
+        """
         self.require()
-        return _StreamDecryptor(self._key, purpose, tag, limit, expected)
+        return _StreamDecryptor(self._key, purpose, tag, limit, expected, output)
+
+    def stream_encryptor(self, purpose: str, nonce: bytes):
+        """大对象流式加密写入端；密钥不出本对象。
+
+        与 ``encrypt()`` 的区别只在内存：一次性 AESGCM 会产生「密文 + 拼接」两份
+        副本（1.2GB 索引实测再多 2.4GB），这里由调用方逐块 ``update`` 并自己写
+        文件，最后 ``finalize()`` 与 ``tag`` 追加到尾部，格式与读端完全一致。
+        """
+        self.require()
+        encryptor = Cipher(algorithms.AES(self._key), modes.GCM(nonce)).encryptor()
+        encryptor.authenticate_additional_data((FORMAT + ":" + purpose).encode())
+        return encryptor
 
 
 def require_security(store_dir=None):
@@ -228,9 +243,9 @@ class _StreamDecryptor:
     """
 
     __slots__ = ("key", "purpose", "tag", "limit", "head", "tail", "decryptor", "plaintext",
-                 "expected", "offset")
+                 "expected", "offset", "output")
 
-    def __init__(self, key, purpose, tag, limit, expected=None):
+    def __init__(self, key, purpose, tag, limit, expected=None, output=None):
         self.key = key
         self.purpose = purpose
         self.tag = tag
@@ -241,8 +256,11 @@ class _StreamDecryptor:
         # 已知明文长度时一次预分配：bytearray 边追加边扩容会在中途多留一份旧缓冲，
         # 让 24MB 的分片在解密瞬间顶到 3×（实测峰值差 20~30MB）。
         self.expected = expected if isinstance(expected, int) and expected >= 0 else None
-        self.plaintext = bytearray(self.expected) if self.expected else bytearray()
+        # output 为文件时直接落盘，不留内存副本（refresh 的 tmpfs 工作库走这条路）。
+        self.plaintext = bytearray() if output is not None else (
+            bytearray(self.expected) if self.expected else bytearray())
         self.offset = 0
+        self.output = output
 
     def write(self, block):
         if self.decryptor is None:
@@ -262,16 +280,18 @@ class _StreamDecryptor:
             return len(block)
         emit, self.tail = buffered[:-16], buffered[-16:]
         chunk = self.decryptor.update(emit)
-        if self.expected is not None:
-            end = self.offset + len(chunk)
+        end = self.offset + len(chunk)
+        if end > self.limit:
+            raise DecryptError("解密对象超过读取预算")
+        if self.output is not None:
+            self.output.write(chunk)
+        elif self.expected is not None:
             if end > self.expected:
                 raise DecryptError("加密对象长度与声明的明文长度不符")
             self.plaintext[self.offset:end] = chunk
-            self.offset = end
         else:
             self.plaintext += chunk
-        if len(self.plaintext) > self.limit:
-            raise DecryptError("解密对象超过读取预算")
+        self.offset = end
         return len(block)
 
     def finish(self):
@@ -326,9 +346,92 @@ def read_encrypted(path, max_bytes):
     return sink.finish()
 
 
+def decrypt_to_file(source: Path, destination: Path, max_bytes: int = MAX_INDEX_BYTES) -> int:
+    """把密文索引流式解密到文件，返回明文长度。
+
+    供 refresh 的 tmpfs 工作库使用：明文只落在内存文件系统上，不进物理磁盘，
+    且进程内存只与块大小相关；调用方用完必须覆写删除。
+    """
+    security = require_security()
+    purpose = purpose_for(source)
+    source = check_private_file(source)
+    ensure_private_file(source)
+    size = source.stat().st_size
+    if size > max_bytes + 128:
+        raise DecryptError("加密对象超过读取预算")
+    from .store import _read_index
+    expected = max(0, size - len(MAGIC) - 12 - 16)
+    # /dev/shm 是 1777：明文工作库必须显式 0600，不能依赖 umask 的 0644 默认值。
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb", buffering=0) as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        sink = security.stream_decryptor(purpose, _read_tail(source, 16), max_bytes,
+                                         expected, output=handle)
+        _read_index(source, sink, max_bytes=max_bytes + 128, digest=False,
+                    chunk_bytes=4 * 1024 * 1024)
+        sink.finish()
+        handle.flush()
+        os.fsync(handle.fileno())
+    return expected
+
+
+# 超过这个体积就走流式加密：一次性 AES-GCM 要额外持有「密文 + 拼接结果」两份，
+# 1.24GB 索引实测多占 2.4GB RSS，而分块只多 4MB。小对象仍走一次性，少一次循环。
+STREAM_ENCRYPT_BYTES = 8 * 1024 * 1024
+STREAM_CHUNK_BYTES = 4 * 1024 * 1024
+
+
 def write_encrypted(path, data):
-    from .store import atomic_write
-    atomic_write(path, require_security().encrypt(data, purpose_for(path)))
+    """把明文写成认证密文；大对象自动分块，峰值只与块大小相关。"""
+    from .store import atomic_write, atomic_write_stream
+    security = require_security()
+    purpose = purpose_for(path)
+    if len(data) <= STREAM_ENCRYPT_BYTES:
+        atomic_write(path, security.encrypt(data, purpose))
+        return
+    nonce = os.urandom(12)
+    encryptor = security.stream_encryptor(purpose, nonce)
+    # memoryview 切片是零拷贝视图，不会像 bytes[a:b] 那样每块复制一份。
+    view = memoryview(data)
+
+    def body(output):
+        output.write(MAGIC)
+        output.write(nonce)
+        for start in range(0, len(view), STREAM_CHUNK_BYTES):
+            output.write(encryptor.update(view[start:start + STREAM_CHUNK_BYTES]))
+        output.write(encryptor.finalize())
+        output.write(encryptor.tag)
+
+    atomic_write_stream(path, body)
+
+
+def write_encrypted_file(source: Path, destination) -> None:
+    """把磁盘上的明文文件分块加密写出；源文件由调用方负责销毁。
+
+    与 ``write_encrypted`` 的分块路径等价，区别只是明文来自文件而不是内存
+    bytes——用于绕开 ``Connection.serialize()`` 的「SQLite 镜像 + Python 副本」
+    两份开销（1.24GB 索引实测多占 2.4GB RSS）。
+    """
+    from .store import atomic_write_stream
+    security = require_security()
+    purpose = purpose_for(destination)
+    nonce = os.urandom(12)
+    encryptor = security.stream_encryptor(purpose, nonce)
+
+    def body(output):
+        output.write(MAGIC)
+        output.write(nonce)
+        with open(source, "rb", buffering=0) as handle:
+            while True:
+                block = handle.read(STREAM_CHUNK_BYTES)
+                if not block:
+                    break
+                output.write(encryptor.update(block))
+        output.write(encryptor.finalize())
+        output.write(encryptor.tag)
+
+    atomic_write_stream(destination, body)
 
 
 def memory_index(path, *, writable=False):

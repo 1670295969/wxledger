@@ -1,4 +1,4 @@
-# WxLedger 0.6.0
+# WxLedger 0.6.1
 
 本人授权下的微信本地数据读取与导出工具，共用 Python service、JSON CLI 和 MCP stdio。**只读**：源库连接一律 `mode=ro` + `PRAGMA query_only=ON`，不发消息、不写回源库。仅处理本人或明确授权的数据；自动密钥捕获只在 Linux 下由显式命令触发，只读**可确认为微信**的运行中进程内存（不 attach、不写、不暂停），其他平台与任意 pid 一律拒绝；不读取或修改 Agent 配置、不联网获取文章。
 
@@ -10,6 +10,7 @@
 | 真实 27 个库的解析情况 | 6 个解析入库；9 个 `needs_key`（密钥懒加载，未进内存）；3 个 `*_fts.db` 结构无法校验；9 个未知 schema。未解析的库只计数不猜 |
 | 3.x | 仅按公开文档构造的合成库，**未在真实 3.x 账号上做过真实解密** |
 | Windows / macOS | 捕获与私有状态后端**未实现** |
+| 活动源不停写刷新（`--snapshot`） | 真实 4.x 文件上验证：一次冻结 27 库 + 27 WAL 用时 6.0s / 670MiB；模拟源持续写入时冻结刷新成功、直读刷新按预期拒绝。**未在微信客户端真实运行写入下验证** |
 | 跨平台、其他微信版本 | 未验收 |
 
 长正文：`compress_content`（4.x）与 `CompressContent`（3.x）按 BLOB=zstd / TEXT=UTF-8 解码后入库；两份正文都非空且不同时保留主字段、只计数上报。未实现的读取能力：媒体/文件正文、`BytesExtra` 解析、`live` 源（一律拒绝）。
@@ -143,11 +144,15 @@ CLI/MCP共用严格 `RuntimeConfig`。只读取显式`--config` JSON，优先级
 
 ```sh
 wxledger refresh --config "<配置文件>" --sync-strategy full
+wxledger refresh --config "<配置文件>" --snapshot   # 先冻结源，微信不停止也能刷新
 wxledger watch --config "<配置文件>" --once
+wxledger watch --config "<配置文件>" --once --snapshot
 wxledger watch --config "<配置文件>" --max-cycles 10
 ```
 
-watch只用于已停写静态源：默认2秒轮询、2秒debounce、刷新最短间隔5秒、300秒完整内容复核；默认最多3次重试，2秒指数退避到60秒，用尽后等下一周期复核。不紧循环，Ctrl-C可取消，JSON错误只返回脱敏错误码。`watch_initial_refresh=false`首轮只建基线，`watch_max_cycles=0`持续运行。启动时一次显式解锁，运行期间内存持有会话key。
+`--snapshot` 在写锁内把账号下全部 `.db` 与 `-wal` 字节复制成私有静态副本（目录 0700、文件 0600，不解密、不落明文），保持 `<root>/<account>/db_storage` 布局以便 `account_id` 与既有 generation 不变。复制后对源再做一遍全量只读复核，两遍的文件集合、stat 版本与 SHA-256 完全一致才接受；不一致整组作废并有界重试（`snapshot_attempts` 默认 3、`snapshot_retry_seconds` 默认 0.5），耗尽即 fail-closed 不发布新代。副本位置默认 `<store>/.snapshots/<账号hash>`，可用 `snapshot_dir` 配置；副本与源授权根不得重叠。本轮所有内容指纹、暂存与解析都对着副本做，冻结完成后源继续写入不影响发布；`compatibility` 用调用方授权的原始根参与身份计算，因此副本路径变化不会触发全量重建，读作用域仍绑定原始源目录。注意一致性窗口是「两遍扫描期间零变化」，不是数据库级事务快照；写入若持续不断导致始终找不到静默窗口，仍会拒绝刷新。
+
+watch 不带 `--snapshot` 时只用于已停写静态源：默认2秒轮询、2秒debounce、刷新最短间隔5秒、300秒完整内容复核；默认最多3次重试，2秒指数退避到60秒，用尽后等下一周期复核。不紧循环，Ctrl-C可取消，JSON错误只返回脱敏错误码。`watch_initial_refresh=false`首轮只建基线，`watch_max_cycles=0`持续运行。启动时一次显式解锁，运行期间内存持有会话key。
 
 资源预算可在安全上限内缩小，包括数据库数量/源字节、记录/文本、分页、文章和导出。主库/WAL在复制或内存加载前执行源字节预算；合成和候选适配器在SQL层检查记录及全部持久化文本字段，索引文本统计包含业务表所有TEXT字段及record_owners归属开销。默认查询100条、最多200条约256KB；分页预算按完整JSON信封（items、generation、next_cursor、status）核算，游标自身另有2048字节上限，超限即失败而不是返回解码端必然拒绝的游标；单条即超预算时只截断正文并标记truncated，非正文超限拒绝。文章详情对完整JSON（含标题、账号、URL、来源和状态元数据）执行响应预算，非正文超限拒绝，正文在UTF-8及JSON预算内截断并带标记。schema/keys检查结果同样按整包预算拒绝，不截断表名。密文索引镜像在发布前限制512MiB，与读取端上限对称。导出上限100000条/64MiB，超限不发布部分结果。
 

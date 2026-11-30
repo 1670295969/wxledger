@@ -90,8 +90,13 @@ def fingerprint_id(entries):
     return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
 
 
-def watch(service, *, once=False, stop_event=None, emit=None, clock=time.monotonic):
-    """有界重试、可取消调度；max_cycles 统计观察周期而非成功刷新次数。"""
+def watch(service, *, once=False, stop_event=None, emit=None, clock=time.monotonic,
+          snapshot=False):
+    """有界重试、可取消调度；max_cycles 统计观察周期而非成功刷新次数。
+
+    ``snapshot=True`` 时每轮先冻结活动源为静态副本，源持续写入也不影响该轮
+    generation；变化检测仍对原始授权根做，保证不会漏掉源更新。
+    """
     stop = stop_event if stop_event is not None else threading.Event()
     config = service.config
     account = service._account(source_mode=config.source_mode)
@@ -132,7 +137,7 @@ def watch(service, *, once=False, stop_event=None, emit=None, clock=time.monoton
                 last_content = now
             if due and failures <= config.watch_retry_count:
                 last_attempt = now
-                result = service.refresh(source_mode=config.source_mode)
+                result = service.refresh(source_mode=config.source_mode, snapshot=snapshot)
                 emit({"event": "refresh", **result})
                 pending = False
                 failures = 0

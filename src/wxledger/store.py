@@ -63,6 +63,36 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
         raise
 
 
+def atomic_write_stream(path: Path, write_body, mode: int = 0o600) -> None:
+    """同 ``atomic_write``，但内容由 ``write_body(文件对象)`` 分块写入。
+
+    用于 1GB 级索引：先把整份密文拼成 bytes 再落盘会让峰值再翻一倍，这里
+    直接对着临时文件流式写，进程内存只与块大小相关。原子替换语义不变。
+    """
+    path = check_private_file(path, missing_ok=True)
+    ensure_private_dir(path.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=".wxledger-", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), mode)
+            write_body(output)
+            output.flush()
+            os.fsync(output.fileno())
+        secure_path(temp, False)
+        check_private_file(path, missing_ok=True)
+        os.replace(temp, path)
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except Exception:
+        with contextlib.suppress(OSError, PathBoundaryError):
+            checked_path(temp).unlink()
+        raise
+
+
 class FileLock:
     def __init__(self, path: Path, *, shared: bool = False):
         self.shared = shared

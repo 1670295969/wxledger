@@ -22,6 +22,10 @@ class RuntimeConfig:
     account_id: str | None = None
     source_mode: str = "offline"
     sync_strategy: str = "incremental"
+    # 活动源冻结：把全部数据库与 WAL 复制成静态副本后再刷新，不需要停止微信写入。
+    snapshot_attempts: int = 3
+    snapshot_retry_seconds: float = 0.5
+    snapshot_dir: Path | None = None
     max_database_count: int = 128
     max_source_bytes: int = 8 * 1024 * 1024 * 1024
     max_records_per_database: int = 50_000
@@ -57,7 +61,7 @@ class RuntimeConfig:
     def __post_init__(self):
         for field in fields(self):
             name, value = field.name, getattr(self, field.name)
-            if name in {"root", "store_dir", "export_dir"}:
+            if name in {"root", "store_dir", "export_dir", "snapshot_dir"}:
                 if value is not None and not isinstance(value, Path):
                     raise ConfigurationError(f"{name} 必须为路径")
             elif name == "account_id":
@@ -93,7 +97,8 @@ _RANGES = {
     "max_text_bytes": (1, 2 * 1024**3), "default_page_size": (1, 200),
     "max_page_size": (1, 200), "max_page_bytes": (4096, 256_000),
     "max_article_bytes": (1, 240_000), "max_export_records": (1, 1_000_000),
-    "max_export_bytes": (1, 2 * 1024**3), "watch_poll_seconds": (0.05, 86400),
+    "max_export_bytes": (1, 2 * 1024**3), "snapshot_attempts": (1, 10),
+    "snapshot_retry_seconds": (0, 60), "watch_poll_seconds": (0.05, 86400),
     "watch_debounce_seconds": (0, 86400), "watch_min_interval_seconds": (0, 86400),
     "watch_content_check_seconds": (0.05, 604800), "watch_retry_count": (0, 100),
     "watch_backoff_seconds": (0.05, 86400), "watch_max_backoff_seconds": (0.05, 86400),
@@ -140,7 +145,7 @@ def load_config(path: Path | None = None, **overrides) -> RuntimeConfig:
             raise ConfigurationError("JSON 配置必须是仅含已知键的对象；不接受密钥字段")
         # 配置本身也必须有效，不能用 CLI 覆盖来掩盖非法字段。
         converted = dict(values)
-        for name in ("root", "store_dir", "export_dir"):
+        for name in ("root", "store_dir", "export_dir", "snapshot_dir"):
             if name in converted:
                 value = converted[name]
                 if not isinstance(value, str) or not value:
@@ -153,7 +158,7 @@ def load_config(path: Path | None = None, **overrides) -> RuntimeConfig:
         raise ConfigurationError("未知 CLI 配置项")
     for name, value in overrides.items():
         if value is not None:
-            values[name] = checked_path(Path(value)) if name in {"root", "store_dir", "export_dir"} else value
+            values[name] = checked_path(Path(value)) if name in {"root", "store_dir", "export_dir", "snapshot_dir"} else value
     return RuntimeConfig(**values)
 
 

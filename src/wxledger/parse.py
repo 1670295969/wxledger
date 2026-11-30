@@ -394,8 +394,7 @@ def create_index(path: Path, parsed: list[ParsedDatabase], account_id: str, gene
     from .errors import PermissionProblem
     if base_index is not None or not hasattr(path, "execute"):
         raise PermissionProblem("索引仅允许在显式内存连接中创建，禁止明文路径")
-    if any(row[2] for row in path.execute("PRAGMA database_list")):
-        raise PermissionProblem("索引连接必须全部位于内存")
+    _require_working_index(path)
     borrowed = True
     connection = path
     try:
@@ -460,13 +459,24 @@ def create_index(path: Path, parsed: list[ParsedDatabase], account_id: str, gene
             connection.close()
 
 
+def _require_working_index(index: sqlite3.Connection) -> None:
+    """工作索引必须来自内存或私有 tmpfs，绝不接受磁盘上的明文库。
+
+    refresh 会把工作库放到 /dev/shm（内存文件系统）以压低峰值；除此之外任何
+    落物理磁盘的明文索引都不允许作为派生来源，避免绕过加密存储边界。
+    """
+    for row in index.execute("PRAGMA database_list"):
+        location = row[2]
+        if location and not location.startswith("/dev/shm/"):
+            raise PermissionProblem("源索引必须位于内存或私有 tmpfs")
+
+
 def build_meta_index(index: sqlite3.Connection) -> sqlite3.Connection:
     """从全量索引派生元数据投影库；不含任何消息正文。
 
     只做拷贝，不做判定：记录是否变化由全量索引负责，投影永远跟随它重建。
     """
-    if any(row[2] for row in index.execute("PRAGMA database_list")):
-        raise PermissionProblem("源索引必须位于内存")
+    _require_working_index(index)
     meta = sqlite3.connect(":memory:")
     try:
         meta.execute("PRAGMA temp_store=MEMORY")
@@ -536,8 +546,7 @@ def build_message_shards(index: sqlite3.Connection, target_bytes: int,
     """
     if not isinstance(target_bytes, int) or isinstance(target_bytes, bool) or target_bytes < 1:
         raise ValueError("分片目标体积必须为正整数")
-    if any(row[2] for row in index.execute("PRAGMA database_list")):
-        raise PermissionProblem("源索引必须位于内存")
+    _require_working_index(index)
     columns = ",".join(MESSAGES_COLUMNS)
     insert = f"INSERT INTO messages VALUES ({','.join('?' for _ in MESSAGES_COLUMNS)})"
     records: list[int] = []
@@ -642,8 +651,7 @@ def build_article_shards(index: sqlite3.Connection, count: int, emit) -> list[in
     """
     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
         raise ValueError("文章分片数必须为正整数")
-    if any(row[2] for row in index.execute("PRAGMA database_list")):
-        raise PermissionProblem("源索引必须位于内存")
+    _require_working_index(index)
     columns = ",".join(ARTICLE_COLUMNS)
     insert = f"INSERT INTO articles VALUES ({','.join('?' for _ in ARTICLE_COLUMNS)})"
     counts: list[int] = []

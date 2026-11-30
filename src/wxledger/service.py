@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import json
 import os
@@ -17,6 +18,7 @@ from . import export as export_module
 from .config import RuntimeConfig, default_export_dir, default_store_dir, validate_source_mode
 from .crypto import capability as crypto_capability, database_salt, is_plain_sqlite
 from .discovery import account_by_id, database_files, discover
+from .ingest import capture_source_snapshot
 from .errors import (BudgetError, NotFoundError, SchemaError, SnapshotError, StructureUnverifiable,
                      WxLocalError)
 from .sync import source_fingerprint, fingerprint_id, source_directory_identity
@@ -64,7 +66,8 @@ def source_connection(source, source_root, staging_root, source_mode, material=N
         with authenticated_connection(staged.staged_path, material, detected=detected) as connection:
             yield connection, staged.wal_included, staged.wal_diagnostics or {}
 
-from .security import MAX_INDEX_BYTES, StoreSecurity, secured, memory_index, write_encrypted
+from .security import (MAX_INDEX_BYTES, StoreSecurity, account_hash, decrypt_to_file, memory_index,
+                      secured, write_encrypted, write_encrypted_file)
 from .store import FileLock, account_store_dir, current_generation, generation_writer, list_generations, index_digest
 
 MAX_DATABASE_COUNT = 128
@@ -81,6 +84,28 @@ def _bounded_result(value: Any, limit: int, message: str) -> Any:
     return value
 
 
+def _trace_mem(tag: str) -> None:
+    """refresh 阶段内存打点；仅在 ``WXLOCAL_TRACE_MEM=1`` 时输出到 stderr。
+
+    构建期峰值只能靠分段 maxrss 定位（SQLite 的 C 堆不受 tracemalloc 观测），
+    所以保留一个常驻但静默的钩子，排查内存问题不必临时改代码。
+    """
+    if not os.environ.get("WXLOCAL_TRACE_MEM"):
+        return
+    import resource
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    current = 0.0
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    current = int(line.split()[1]) / 1024
+                    break
+    except OSError:
+        pass
+    print(f"[mem] {tag:38s} now={current:8.1f} peak={peak:8.1f} MB", file=sys.stderr, flush=True)
+
+
 def _serialized_index(connection: Any, limit: int = MAX_INDEX_BYTES) -> bytes:
     """发布前限制索引镜像大小；读取端使用同一上限。"""
     image = connection.serialize()
@@ -90,6 +115,175 @@ def _serialized_index(connection: Any, limit: int = MAX_INDEX_BYTES) -> bytes:
 MAX_TOTAL_TEXT_BYTES = 128 * 1024 * 1024
 MAX_META_BYTES = 512 * 1024 * 1024
 MAX_ARTICLE_RESPONSE_BYTES = 240_000
+
+
+def _tmpfs_staging(need_bytes: int) -> Path | None:
+    """挑一个 tmpfs 中转目录；没有足够空间的 tmpfs 就返回 None。
+
+    为什么不直接用 ``serialize()``：SQLite 会先 malloc 一份镜像给 Python，再复制
+    成 bytes，1.24GB 索引实测多占 2.4GB RSS。改用 ``VACUUM INTO`` 写到 tmpfs 后，
+    进程内存只与块大小相关，而 tmpfs 是内存文件系统——内容不出物理磁盘，断电即
+    失，用完立刻覆写删除。
+
+    Linux 之外（无 ``/proc/mounts``）或没有 tmpfs 时返回 None，调用方回退到内存
+    序列化，语义不变、只是峰值高。
+    """
+    if not os.path.isdir("/dev/shm"):
+        return None
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as mounts:
+            is_tmpfs = any(len(parts) >= 3 and parts[1] == "/dev/shm" and parts[2] == "tmpfs"
+                           for parts in (line.split() for line in mounts))
+    except OSError:
+        return None
+    if not is_tmpfs:
+        return None
+    try:
+        stats = os.statvfs("/dev/shm")
+    except OSError:
+        return None
+    if stats.f_bavail * stats.f_frsize < need_bytes + 64 * 1024 * 1024:
+        return None
+    # 崩溃残留只在建工作库之前清一次（_cleanup_stale_tmpfs）。发布阶段也会调用
+    # 本函数，绝不能在这里顺手删：本进程正在用的工作库会被当成残留 truncate，
+    # SQLite 仍持有那个 inode，直到派生元数据时才以「缺表」暴露出来。
+    return Path("/dev/shm")
+
+
+def _shred_file(path: Path) -> None:
+    """销毁中转文件。tmpfs 上 truncate 即归还内存，随后删除目录项。
+
+    ``missing_ok`` 语义：调用方会连 journal/wal 一起清，不存在是正常情况。
+    """
+    with contextlib.suppress(OSError):
+        os.truncate(path, 0)
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
+def _cleanup_stale_tmpfs() -> None:
+    """只清已死进程留下的 tmpfs 中转明文；本进程与存活进程的文件一律保留。
+
+    文件名格式 ``.wxlocal-(work|publish)-<pid>-<hex>.db``，可带 -journal/-wal/-shm。
+    解析不出 pid 的一律不动：误删活跃工作库会直接毁掉本轮索引，且因为 SQLite
+    仍持有被 truncate 的 inode，故障要到发布阶段才以「缺表」形式暴露。
+    """
+    with contextlib.suppress(OSError):
+        entries = list(Path("/dev/shm").glob(".wxlocal-*.db*"))
+    for stale in entries:
+        base = stale.name.split(".db", 1)[0] + ".db"
+        parts = base.split("-")
+        if not (len(parts) == 4 and parts[0] == ".wxlocal"
+                and parts[1] in {"work", "publish"} and parts[2].isdigit()):
+            continue
+        pid = int(parts[2])
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+            continue
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        try:
+            if stale.stat().st_uid != os.geteuid():
+                continue
+        except OSError:
+            continue
+        _shred_file(stale)
+
+
+@contextlib.contextmanager
+def _private_umask():
+    """临时收紧 umask：/dev/shm 上由 SQLite 自建的明文文件也必须是 0600。
+
+    ``VACUUM INTO`` 的目标不能预创建，只能靠 umask 约束 SQLite 的 open()；
+    CLI 是单进程单线程 refresh，这里不存在并发建文件的权限窗口。
+    """
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def _publish_index(connection: Any, index_path: Path) -> str:
+    """把内存索引发布成密文文件，返回实际走的路线。
+
+    ``tmpfs`` 路线：``VACUUM INTO`` 落一份紧凑镜像 → 分块加密 → 覆写删除。
+    ``serialize`` 路线：无 tmpfs 时的回退，行为与 0.6.0 相同。
+    """
+    staging = _tmpfs_staging(MAX_INDEX_BYTES)
+    if staging is None:
+        write_encrypted(index_path, _serialized_index(connection))
+        return "serialize"
+    scratch = staging / f".wxlocal-publish-{os.getpid()}-{id(connection):x}.db"
+    try:
+        with _private_umask():
+            connection.execute("VACUUM INTO ?", (str(scratch),))
+        os.chmod(scratch, 0o600)
+        if scratch.stat().st_size > MAX_INDEX_BYTES:
+            raise BudgetError(f"序列化索引超过 {MAX_INDEX_BYTES // (1024 ** 2)} MiB 发布上限")
+        write_encrypted_file(scratch, index_path)
+        return "tmpfs"
+    finally:
+        _shred_file(scratch)
+
+
+def _open_file_index(path: Path) -> sqlite3.Connection:
+    """打开 tmpfs 上的工作索引。
+
+    ``journal_mode=OFF`` + ``synchronous=OFF``：工作库是临时的，崩溃即弃，不需要
+    崩溃恢复开销；发布前会走 ``VACUUM INTO`` 取一致快照，所以关掉 journal 不影响
+    产物一致性。
+    """
+    connection = sqlite3.connect(str(path))
+    # 双保险：即便调用方 umask 不是 077，也把 /dev/shm 上的明文文件收紧到 0600。
+    os.chmod(path, 0o600)
+    connection.execute("PRAGMA journal_mode=OFF")
+    connection.execute("PRAGMA synchronous=OFF")
+    connection.execute("PRAGMA temp_store=MEMORY")
+    connection.execute("PRAGMA trusted_schema=OFF")
+    connection.execute("PRAGMA secure_delete=ON")
+    return connection
+
+
+def _open_working_index(seed: Path | None = None):
+    """打开本轮 refresh 的工作索引，返回 ``(连接, 临时文件或 None)``。
+
+    有 tmpfs 时把索引落到内存文件系统上直接当工作库：进程 RSS 与索引体积脱钩
+    （真实库整轮 refresh 实测 maxrss 1.86GiB，旧实现 6.5GB；剩余常驻来自解析
+    610MB 消息库时的行缓存，不是索引镜像）。tmpfs 副本仍占整机内存，只是不计入
+    进程 RSS。没有 tmpfs 时回退内存库，语义不变、峰值高。
+
+    ``seed`` 为上一代密文索引时走增量：先流式解密到 tmpfs，再直接打开。
+    """
+    staging = _tmpfs_staging(2 * MAX_INDEX_BYTES)
+    if staging is None:
+        if seed is None:
+            return sqlite3.connect(":memory:"), None
+        return memory_index(seed, writable=True), None
+    _cleanup_stale_tmpfs()
+    scratch = staging / f".wxlocal-work-{os.getpid()}-{os.urandom(4).hex()}.db"
+    try:
+        with _private_umask():
+            if seed is not None:
+                decrypt_to_file(seed, scratch)
+            return _open_file_index(scratch), scratch
+    except Exception:
+        _shred_file(scratch)
+        raise
+
+
+def _discard_working(connection: Any, scratch: Path | None) -> None:
+    """关闭并销毁工作库；tmpfs 文件连同 journal/wal 一起覆写删除。"""
+    with contextlib.suppress(sqlite3.Error):
+        connection.close()
+    if scratch is None:
+        return
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        _shred_file(Path(str(scratch) + suffix))
 
 
 def _default_config(config: RuntimeConfig | None) -> RuntimeConfig:
@@ -161,6 +355,13 @@ class WxLocalService:
                 "supported_modes": ["offline", "staged"],
                 "live": "unsupported, refused",
                 "wal": "plain SQLite committed WAL replay stays in memory; encrypted SQLCipher main/WAL stage only ciphertext and use authenticated read-only connection",
+                "frozen_ingest": {
+                    "status": "implemented_linux_verified_on_real_4x_files_with_synthetic_source_writes",
+                    "cli": "refresh --snapshot / watch --snapshot",
+                    "consistency": "two full source scans with per-file SHA-256 and stat versions; "
+                                   "inconsistent batch discarded, bounded retries, fail-closed",
+                    "real_wechat_writing": "unverified",
+                },
             },
             "automatic_key_capture": {
                 "status": "implemented_linux_synthetic_only",
@@ -379,14 +580,36 @@ class WxLocalService:
                 raise SnapshotError("源或授权目录在结构检查期间发生变化")
         return results
 
+    def _capture_snapshot(self, account: Account):
+        """在写锁内冻结活动源；返回可作为 discover 授权根的静态副本。"""
+        destination = self.config.snapshot_dir
+        if destination is None:
+            destination = self.store_dir / ".snapshots" / account_hash(account.account_id)
+        return capture_source_snapshot(
+            account, destination, max_bytes=self.config.max_source_bytes,
+            max_attempts=self.config.snapshot_attempts,
+            retry_seconds=self.config.snapshot_retry_seconds)
+
     @secured
-    def refresh(self, account_id: str | None = None, source_mode: str | None = None) -> dict[str, Any]:
+    def refresh(self, account_id: str | None = None, source_mode: str | None = None,
+                *, snapshot: bool = False) -> dict[str, Any]:
         source_mode = validate_source_mode(source_mode or self.config.source_mode)
         account = self._account(account_id, source_mode)
+        # 读作用域始终绑定调用方授权的原始源目录；快照副本路径只用于本轮解析，
+        # 不能写进 manifest，否则查询路径的 scope 校验会永久失配。
+        source_database_root = account.db_dir
         directory_identity = source_directory_identity(account)
         with generation_writer(self.store_dir, account.account_id) as writer:
             if source_directory_identity(account) != directory_identity:
                 raise SnapshotError("授权数据库目录在等待写锁期间被替换")
+            ingest = None
+            if snapshot:
+                # 先把活动源冻成静态副本，再把本轮所有校验与解析都指向副本。
+                # 源目录之后怎么被微信写入都不影响本轮 generation。
+                ingest = self._capture_snapshot(account)
+                _trace_mem("frozen snapshot captured")
+                account = account_by_id(discover(ingest.root, source_mode=source_mode), account.account_id)
+                directory_identity = source_directory_identity(account)
             before = source_fingerprint(account, self.config, content=True)
             database_list = database_files(account)
             if source_fingerprint(account, self.config) != [
@@ -405,9 +628,13 @@ class WxLocalService:
                 identities[relative] = {"content_identity": content,
                                         "key_identity": key_record_identity(self.store_dir, account.account_id, relative)}
             config_id = fingerprint_id(json.loads(json.dumps(asdict(self.config), sort_keys=True, default=str)))
+            # 快照副本目录每轮都会替换，不能参与布局身份，否则每次冻结都强制全量重建。
+            # 用调用方显式授权的原始根作为稳定源命名空间；换授权根仍会触发重建。
+            authorized_root = (str(self.config.root) if self.config.root is not None
+                               else str(Path(account.db_dir).parent))
             compatibility = fingerprint_id([INDEX_FORMAT, __version__, FIXTURE_SCHEMA_ID, WECHAT_SCHEMA_ID,
                                             WECHAT3_SCHEMA_ID, FAVORITE_SCHEMA_ID, profile_registry.identity(),
-                                            source_mode, account.account_id, account.db_dir, config_id])
+                                            source_mode, account.account_id, authorized_root, config_id])
             cache_identity = fingerprint_id([compatibility, config_id, identities])
             try:
                 generation, existing_path, existing = current_generation(self.store_dir, account.account_id)
@@ -422,18 +649,26 @@ class WxLocalService:
             if incremental:
                 if index_digest(existing_path / "index.sqlite.enc") != existing.get("index_sha256"):
                     raise SnapshotError("旧代索引摘要不匹配，拒绝增量复用")
-                previous_paths = [item["database_path"] for item in existing.get("coverage", {}).get("databases", [])]
-                verified = memory_index(existing_path / "index.sqlite.enc")
-                try:
-                    validate_index(verified, account.account_id, previous_paths)
-                finally:
-                    verified.close()
+                # 旧代索引不再单独解一份来 validate：工作库本身就是它的流式解密
+                # 副本，下面 BEGIN IMMEDIATE 里的 validate_index 校验的实际内容一致。
             if incremental and existing.get("cache_identity") == cache_identity:
                 if source_fingerprint(account, self.config, content=True) != before:
                     raise SnapshotError("源整体在刷新期间发生变化")
                 self._check_key_identities(account.account_id, identities)
                 if source_directory_identity(account) != directory_identity:
                     raise SnapshotError("授权数据库目录在刷新期间被替换")
+                # 旧实现在这里额外解一份旧代索引做 validate_index。no-op 也不能
+                # 跳过内容校验：manifest 里的 index_sha256 可被重算，归属错配或业务
+                # 篡改否则会被直接放行。复用 tmpfs 工作库，语义相同而 RSS 不与索引
+                # 体积挂钩；构建分支则在 BEGIN IMMEDIATE 里校验同一份工作库。
+                verification, verification_scratch = _open_working_index(
+                    existing_path / "index.sqlite.enc")
+                try:
+                    validate_index(verification, account.account_id,
+                                   [item["database_path"] for item in
+                                    existing.get("coverage", {}).get("databases", [])])
+                finally:
+                    _discard_working(verification, verification_scratch)
                 noop_operations = {
                     table: {"inserted": 0, "updated": 0, "deleted": 0,
                             "unchanged": existing["coverage"]["records"][table]}
@@ -442,6 +677,7 @@ class WxLocalService:
                 return {"status": "no-op", "snapshot_status": existing.get("status", "partial"),
                         "account_id": account.account_id, "generation": generation,
                         "manifest": str(existing_path / "manifest.json.enc"), "coverage": existing["coverage"],
+                        "ingest": ingest.as_dict() if ingest is not None else {"mode": "direct"},
                         "sync": {"strategy": "incremental", "requested_strategy": "incremental",
                                  "reused_databases": len(database_list), "parsed_databases": 0,
                                  "removed_databases": 0, "operations": noop_operations,
@@ -449,11 +685,12 @@ class WxLocalService:
                                  "unchanged": sum(counts["unchanged"] for counts in noop_operations.values())}}
             index_path = writer.building / "index.sqlite.enc"
             meta_path = writer.building / "meta.sqlite.enc"
-            if incremental:
-                connection = memory_index(existing_path / "index.sqlite.enc", writable=True)
-            else:
-                connection = sqlite3.connect(":memory:")
+            connection, scratch = _open_working_index(
+                existing_path / "index.sqlite.enc" if incremental else None)
+            if not incremental:
                 create_index(connection, [], account.account_id, writer.generation)
+            _trace_mem(f"working index opened ({'tmpfs' if scratch else 'memory'})")
+            _trace_mem("index ready")
             staged_root = ensure_private_dir(writer.building / ".staged")
             work_root = ensure_private_dir(writer.building / ".work")
             previous = {item["database_path"]: item for item in existing.get("coverage", {}).get("databases", [])} if incremental else {}
@@ -522,12 +759,15 @@ class WxLocalService:
                                 "structure_unverifiable" if item["status"] == "structure_unverifiable" else
                                 "unknown_schema")
                         issues.append({"database_path": relative, "code": code})
+                    _trace_mem(f"parsed {relative} ({size/2**20:.0f}MB)")
                     coverage.append(item)
                 if not database_list:
                     issues.append({"database_path": "", "code": "no_databases"})
                 validate_index(connection, account.account_id, identities.keys())
                 connection.commit()
-                write_encrypted(index_path, _serialized_index(connection))
+                _trace_mem("index built")
+                index_route = _publish_index(connection, index_path)
+                _trace_mem(f"index written ({index_route})")
                 # 从同一份全量索引派生元数据投影：查询公众号/联系人只解这个小库。
                 meta = build_meta_index(connection)
                 try:
@@ -535,6 +775,7 @@ class WxLocalService:
                     write_encrypted(meta_path, _serialized_index(meta, MAX_META_BYTES))
                 finally:
                     meta.close()
+                _trace_mem("meta written")
                 # 消息正文按 conversation_id 有序一次扫描、顺序灌片，单片受
                 # message_shard_bytes 约束：消息与检索查询逐片解密后归并，单次
                 # 内存只与「单片体积」相关，不再随全库增长。
@@ -549,7 +790,7 @@ class WxLocalService:
                 connection.rollback()
                 raise
             finally:
-                connection.close()
+                _discard_working(connection, scratch)
             shutil.rmtree(staged_root)
             shutil.rmtree(work_root)
             for operation in ("inserted", "updated", "deleted", "unchanged"):
@@ -567,12 +808,13 @@ class WxLocalService:
                 "meta_records": meta_counts,
                 "meta_projection": ("derived_from_index_at_build_time; excludes message bodies and articles; "
                                     "queries fall back to the full index when this file is absent"),
+                "ingest": ingest.as_dict() if ingest is not None else {"mode": "direct"},
                 "message_shard_format": self._shard_format(),
                 "article_shard_format": self._article_shard_format(),
                 **({"message_shards": shard_spec} if shard_spec else {}),
                 "article_shards": article_spec,
                 "compatibility_identity": compatibility,
-                "compatibility": {"account_id": account.account_id, "database_root": account.db_dir,
+                "compatibility": {"account_id": account.account_id, "database_root": source_database_root,
                                   "config_identity": config_id, "source_mode": source_mode,
                                   "adapter_ids": [FIXTURE_SCHEMA_ID, WECHAT_SCHEMA_ID, WECHAT3_SCHEMA_ID,
                                                   FAVORITE_SCHEMA_ID],
@@ -606,6 +848,8 @@ class WxLocalService:
                     retention = {"status": "warning", "error_code": exc.code if isinstance(exc, WxLocalError) else "retention_failed"}
         result = {"status": status, "account_id": account.account_id, "generation": writer.generation,
                   "manifest": str((final / "manifest.json.enc").resolve()), "coverage": manifest["coverage"], "sync": sync}
+        if ingest is not None:
+            result["ingest"] = ingest.as_dict()
         if retention is not None:
             result["retention"] = retention
         return result

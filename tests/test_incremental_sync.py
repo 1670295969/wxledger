@@ -236,7 +236,10 @@ class IncrementalSyncTests(unittest.TestCase):
 
         def traced_connect(database, *args, **kwargs):
             connection = real_connect(database, *args, **kwargs)
-            if database == ":memory:":
+            # 全量索引可能是 :memory:（无 tmpfs 时回退），也可能是 /dev/shm 上的
+            # tmpfs 工作库（0.6.1 起为压低构建峰值的默认路径）；两者都要追踪，
+            # 后面仍按「是否触及 record_owners」筛出唯一的索引连接。
+            if database == ":memory:" or str(database).startswith("/dev/shm/.wxlocal-work-"):
                 bucket = []
                 per_connection.append(bucket)
                 connection.set_trace_callback(bucket.append)
@@ -258,7 +261,8 @@ class IncrementalSyncTests(unittest.TestCase):
             expected.update((table, "DELETE", stable_id) for stable_id in old.keys() - new.keys())
             expected.update((table, "UPDATE", stable_id) for stable_id in old.keys() & new.keys()
                             if old[stable_id] != new[stable_id])
-        # 只认全量索引连接的语句：它是唯一会触及 record_owners 的内存库。
+        # 只认全量索引连接的语句：它是唯一会触及 record_owners 的工作库
+        # （可能是 :memory:，也可能是 /dev/shm 上的 tmpfs 文件库）。
         # 元数据投影库（meta.sqlite.enc）每次刷新都从全量索引重新派生，
         # 其中的全量 INSERT 是派生成本，不是"重写未变化的业务行"。
         statements = [statement for bucket in per_connection
