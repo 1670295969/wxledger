@@ -193,10 +193,10 @@ class WxLocalService:
                 "readers": {"contacts/sessions/favorites/stats 计数": "meta.sqlite.enc",
                             "articles 列表": "全部文章分片逐片解密后归并",
                             "文章正文": "该 stable_id 所属的 1 个文章分片",
-                            "messages 指定会话": "该会话所属桶的消息分片（通常 1 片）",
+                            "messages 指定会话": "按 ranges 命中的连续消息分片（通常 1 片，超大会话跨片）",
                             "messages 跨会话 / search": "全部消息分片逐片解密后归并"},
                 "fallback": "旧代缺投影或任一分片时回退上一级（meta → 全量索引）；文件存在但认证失败则报错，不静默降级",
-                "merge_policy": "每片各取 limit+1 行再全局排序截断；桶数/目标体积/文章片数属布局身份，改配置触发全量重建",
+                "merge_policy": "每片各取 limit+1 行再全局排序截断；分片开关/目标体积/文章片数属布局身份，改配置触发全量重建",
                 "measured_real_linux": {
                     "corpus": "236,832 消息 / 79,016 文章 / 767 会话；全量索引 1.24GB",
                     "meta_bytes": "178MB → 22MB",
@@ -535,8 +535,9 @@ class WxLocalService:
                     write_encrypted(meta_path, _serialized_index(meta, MAX_META_BYTES))
                 finally:
                     meta.close()
-                # 消息正文按会话哈希桶切分，桶内再按目标体积切块：消息与检索查询
-                # 逐片解密后归并，单次内存只与「单片体积」相关，不再随全库增长。
+                # 消息正文按 conversation_id 有序一次扫描、顺序灌片，单片受
+                # message_shard_bytes 约束：消息与检索查询逐片解密后归并，单次
+                # 内存只与「单片体积」相关，不再随全库增长。
                 # 文章按 stable_id 哈希独立分片：列表跨片归并，取正文只解 1 片。
                 shard_spec = None
                 article_spec = None
@@ -645,7 +646,7 @@ class WxLocalService:
                            "when any shard is absent")}
 
     def _write_message_shards(self, index, directory: Path, totals: dict) -> dict:
-        """逐桶加密落盘；每个分片单独 AEAD，认证边界与全量索引一致。"""
+        """逐片加密落盘；每个分片单独 AEAD，认证边界与全量索引一致。"""
         digests: dict[str, str] = {}
         sizes: dict[str, int] = {}
 
