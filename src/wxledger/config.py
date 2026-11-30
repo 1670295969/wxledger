@@ -45,10 +45,14 @@ class RuntimeConfig:
     retention_enabled: bool = False
     retention_keep_generations: int = 3
     retention_grace_seconds: float = 86400.0
-    # 消息正文分片数：0/1 表示不分片（查询退化为整库解密）。
-    # 分片是按会话哈希切分的派生投影，跨片查询逐片解密后归并，
-    # 单次查询内存只与「单分片大小」相关，不随全库增长。
+    # 消息正文分片：分桶数（会话哈希）与单分片目标体积。
+    # 0/1 分桶表示不分片（查询退化为整库解密）。分片是派生投影，跨片查询逐片
+    # 解密后归并，单次查询内存 ≈ 2×单分片体积，与全库体积解耦。
     message_shards: int = 16
+    message_shard_bytes: int = 8 * 1024 * 1024
+    # 文章分片数：公众号列表/取正文按 stable_id 哈希路由，列表跨片归并。
+    # 文章行大小均匀，固定片数即可；片数属布局身份，改配置触发全量重建。
+    article_shards: int = 16
 
     def __post_init__(self):
         for field in fields(self):
@@ -95,6 +99,10 @@ _RANGES = {
     "watch_backoff_seconds": (0.05, 86400), "watch_max_backoff_seconds": (0.05, 86400),
     "watch_max_cycles": (0, 10_000_000), "retention_keep_generations": (1, 10000),
     "retention_grace_seconds": (0, 315360000), "message_shards": (0, 256),
+    # 单片目标体积：小于 256KiB 会让分片数膨胀（每片都是一个 SQLite 文件），
+    # 大于 512MiB 则失去「峰值受控」的意义。
+    "message_shard_bytes": (256 * 1024, 512 * 1024**2),
+    "article_shards": (1, 256),
 }
 
 

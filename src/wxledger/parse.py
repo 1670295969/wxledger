@@ -21,30 +21,60 @@ INDEX_TABLES = ("messages", "contacts", "sessions", "articles", "favorites")
 # 全量解密进内存。这里把非消息表 + 消息的"时间/会话/发送者"窄投影单独发布成一个
 # 小库，查询时只解小库。它**不含任何消息正文**，也不参与增量变更判定——每次刷新
 # 都从全量索引重新派生，全量索引仍是唯一事实来源。
-META_FORMAT = "wxlocal.meta-projection.v1"
-META_MIRRORED_TABLES = ("contacts", "sessions", "articles", "favorites")
+#
+# v2 进一步瘦身：文章表移出到独立分片（article-shards），消息窄表去掉 stable_id
+# 与两个索引——它们只服务 count(*)/count(DISTINCT)，占了 59MB 却没人需要。
+# 投影因此从 178MB 降到约 27MB，查询峰值约 2×27MB。
+META_FORMAT = "wxlocal.meta-projection.v2"
+META_MIRRORED_TABLES = ("contacts", "sessions", "favorites")
 META_TABLES = META_MIRRORED_TABLES + ("message_index",)
 META_SCHEMA = (
     "CREATE TABLE contacts (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, contact_id TEXT NOT NULL, display_name TEXT NOT NULL, kind TEXT NOT NULL);"
     "CREATE INDEX contacts_order ON contacts(contact_id, stable_id);"
     "CREATE TABLE sessions (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, contact_id TEXT NOT NULL, last_timestamp INTEGER NOT NULL, unread_count INTEGER);"
     "CREATE INDEX sessions_order ON sessions(last_timestamp DESC, stable_id);"
-    "CREATE TABLE articles (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, account_name TEXT NOT NULL, published_at INTEGER, url TEXT, content TEXT);"
-    "CREATE INDEX articles_order ON articles(published_at, stable_id);"
     "CREATE TABLE favorites (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, local_id INTEGER NOT NULL, kind INTEGER NOT NULL, saved_at INTEGER NOT NULL, title TEXT NOT NULL, description TEXT, url TEXT, account_name TEXT, source_type TEXT, content TEXT NOT NULL);"
     "CREATE INDEX favorites_order ON favorites(saved_at, stable_id);"
     "CREATE INDEX favorites_kind ON favorites(kind, saved_at, stable_id);"
-    "CREATE TABLE message_index (stable_id TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL);"
-    "CREATE INDEX message_index_order ON message_index(timestamp, stable_id);"
+    "CREATE TABLE message_index (timestamp INTEGER NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL);"
+    "PRAGMA user_version = 2;"
+)
+# 元数据投影里 message_index 的列（v2 去掉 stable_id：统计只要计数与去重集合）。
+MESSAGE_INDEX_COLUMNS = ("timestamp", "conversation_id", "sender_id")
+
+# --- 派生文章分片（articles-NNN.sqlite.enc） -------------------------------
+# 文章行是 meta 里最大的一张表（79k 行 ≈ 65MB），而查公众号更新一次只需要一页。
+# 按 stable_id 哈希切成固定片：列表按 (published_at, stable_id) 跨片归并，
+# 单篇取正文按哈希只解 1 片。固定片数即可路由，不需要体积切块（行大小均匀）。
+ARTICLE_FORMAT = "wxlocal.article-shards.v1"
+ARTICLE_COLUMNS = ("stable_id", "account_id", "generation", "source", "title",
+                   "account_name", "published_at", "url", "content")
+ARTICLE_SCHEMA = (
+    "CREATE TABLE articles (stable_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, generation TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, account_name TEXT NOT NULL, published_at INTEGER, url TEXT, content TEXT);"
+    "CREATE INDEX articles_order ON articles(published_at, stable_id);"
     "PRAGMA user_version = 1;"
 )
 
+
+def article_shard_name(index: int) -> str:
+    return f"articles-{index:03d}.sqlite.enc"
+
+
+def article_shard(stable_id: str, count: int) -> int:
+    """文章 → 分片号。构建与查询必须用同一算法，否则取正文会找不到行。"""
+    return message_bucket(stable_id, count)
+
 # --- 派生消息正文分片（messages-NNN.sqlite.enc） ---------------------------
-# meta 投影把「查文章」降到 385MB，但消息与搜索仍要整库解密 1.24GB（峰值 2.58GB）。
-# 把 messages 按会话哈希切成 K 份独立密文：按会话查询只解 1 片，跨会话/全文检索
-# 逐片解密后归并。与 meta 一样是**派生投影**，每次刷新重建、不参与增量判定，
-# 全量索引仍是唯一事实来源；缺分片时查询回退全量索引。
-MESSAGES_FORMAT = "wxlocal.messages-shards.v1"
+# 整文件 AEAD 没有随机访问：一个密文文件必须整体解密，于是内存峰值 ≈ 2×单文件
+# 体积（明文 + 内存库）。v1 按会话哈希切固定 K 片，实测最大一片 144MB，峰值仍
+# 371MB；v2 加了一层桶内体积切块。v3 收敛成一个更简单的布局：
+#   * 一次有序扫描（conversation_id, timestamp, stable_id）顺序灌片；
+#   * 单片体积受 target_bytes 约束，超大会话自然跨多片；
+#   * 每片记 [lo, hi] 会话边界，按会话查询命中 1 片（跨片会话命中连续几片）。
+# 于是峰值 ≈ 2×target_bytes，与全库体积无关，且路由不需要哈希桶表。
+# 分片仍是**派生投影**：每次刷新重建、不参与增量判定，全量索引是唯一事实来源；
+# 缺片时查询回退全量索引。
+MESSAGES_FORMAT = "wxlocal.messages-shards.v3"
 MESSAGES_COLUMNS = ("stable_id", "account_id", "generation", "source",
                     "conversation_id", "sender_id", "timestamp", "content")
 MESSAGES_SCHEMA = (
@@ -57,12 +87,21 @@ def message_shard_name(index: int) -> str:
     return f"messages-{index:03d}.sqlite.enc"
 
 
-def message_shard(conversation_id: str, count: int) -> int:
-    """会话 → 分片号。构建与查询必须用同一算法，否则按会话查询会找不到行。"""
-    if count < 1:
-        raise ValueError("分片数必须为正整数")
+def message_bucket(conversation_id: str, buckets: int) -> int:
+    """会话 → 哈希桶号。构建与查询必须用同一算法，否则按会话查询会找不到行。"""
+    if not isinstance(buckets, int) or isinstance(buckets, bool) or buckets < 1:
+        raise ValueError("分桶数必须为正整数")
     digest = hashlib.sha256(conversation_id.encode("utf-8")).digest()
-    return int.from_bytes(digest[:4], "big") % count
+    return int.from_bytes(digest[:4], "big") % buckets
+
+
+def _message_row_cost(row) -> int:
+    """估算一行的落盘字节，用于切块边界。
+
+    只要求「同一输入切分稳定、与真实体积同量级」；分片边界不参与任何认证或
+    正确性判定，所以按字符数估算即可，避免为 1GB 正文逐行 encode。
+    """
+    return len(row[0]) + len(row[3]) + len(row[4]) + len(row[5]) + len(row[7]) + 96
 FIXTURE_SCHEMA_ID = "wxlocal.synthetic-fixture.v1"
 TABLES: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "wxlocal_messages": (
@@ -444,12 +483,12 @@ def build_meta_index(index: sqlite3.Connection) -> sqlite3.Connection:
                 if not batch:
                     break
                 meta.executemany(insert, batch)
-        cursor = index.execute("SELECT stable_id,timestamp,conversation_id,sender_id FROM messages")
+        cursor = index.execute("SELECT timestamp,conversation_id,sender_id FROM messages")
         while True:
             batch = cursor.fetchmany(8192)
             if not batch:
                 break
-            meta.executemany("INSERT INTO message_index VALUES (?,?,?,?)", batch)
+            meta.executemany("INSERT INTO message_index VALUES (?,?,?)", batch)
         meta.commit()
         return meta
     except BaseException:
@@ -472,56 +511,101 @@ def validate_messages_shard(connection: sqlite3.Connection) -> int:
     return int(connection.execute("SELECT count(*) FROM messages").fetchone()[0])
 
 
-def build_message_shards(index: sqlite3.Connection, count: int, emit) -> list[int]:
-    """按会话哈希逐桶构建消息分片；``emit(分片号, 内存连接)`` 负责加密落盘。
+def _new_messages_shard() -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA temp_store=MEMORY")
+    connection.execute("PRAGMA secure_delete=ON")
+    connection.executescript(MESSAGES_SCHEMA)
+    return connection
 
-    逐桶构建是有意的：每轮只有一个分片驻留内存，构建期峰值只与单分片相关，
-    而不是把 1GB 正文同时摊成 K 份。代价是全表被扫 K 遍（内存库顺序扫）。
+
+def build_message_shards(index: sqlite3.Connection, target_bytes: int,
+                         emit) -> dict[str, list]:
+    """按会话顺序 + 目标体积切分消息正文；``emit(分片号, 内存连接)`` 负责落盘。
+
+    一次有序扫描（conversation_id, timestamp, stable_id）顺序灌片，凑满
+    ``target_bytes`` 就封片：
+
+    * 任一时刻只有一个分片在内存里增长，构建峰值只与单片相关；
+    * 分片是**按会话 id 连续**的区间，于是路由只需每片的 ``[lo, hi]`` 边界
+      （``ranges``），按会话查询通常命中 1 片，不必扫全部分片；
+    * 单个超大会话跨多片时，这些片共享同一个 id，``ranges`` 里连续出现，
+      查询侧线性扫边界即可收齐。
+
+    返回 ``{"records": [...], "ranges": [[lo, hi], ...]}``，顺序与分片号一致。
     """
-    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
-        raise ValueError("分片数必须为正整数")
+    if not isinstance(target_bytes, int) or isinstance(target_bytes, bool) or target_bytes < 1:
+        raise ValueError("分片目标体积必须为正整数")
     if any(row[2] for row in index.execute("PRAGMA database_list")):
         raise PermissionProblem("源索引必须位于内存")
     columns = ",".join(MESSAGES_COLUMNS)
     insert = f"INSERT INTO messages VALUES ({','.join('?' for _ in MESSAGES_COLUMNS)})"
-    counts: list[int] = []
-    for shard in range(count):
-        connection = sqlite3.connect(":memory:")
-        try:
-            connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA secure_delete=ON")
-            connection.executescript(MESSAGES_SCHEMA)
-            cursor = index.execute(f"SELECT {columns} FROM messages")
-            while True:
-                batch = cursor.fetchmany(8192)
-                if not batch:
-                    break
-                rows = [row for row in batch if message_shard(row[4], count) == shard]
-                if rows:
-                    connection.executemany(insert, rows)
-            connection.commit()
-            counts.append(validate_messages_shard(connection))
-            emit(shard, connection)
-        finally:
+    records: list[int] = []
+    ranges: list[list[str]] = []
+    position = 0
+    connection: sqlite3.Connection | None = None
+    pending: list[tuple] = []
+    cost = 0
+    lo = hi = None
+
+    def flush() -> None:
+        """封片：写入挂起行 → 校验 → 交给 emit 加密落盘 → 释放内存库。"""
+        nonlocal connection, pending, cost, position, lo, hi
+        if connection is None:
+            return
+        if pending:
+            connection.executemany(insert, pending)
+            pending = []
+        connection.commit()
+        records.append(validate_messages_shard(connection))
+        emit(position, connection)
+        position += 1
+        ranges.append([lo, hi])
+        connection.close()
+        connection = None
+        cost = 0
+        lo = hi = None
+
+    try:
+        cursor = index.execute(
+            f"SELECT {columns} FROM messages ORDER BY conversation_id, timestamp, stable_id")
+        while True:
+            batch = cursor.fetchmany(1024)
+            if not batch:
+                break
+            for row in batch:
+                if connection is None:
+                    connection = _new_messages_shard()
+                    lo = hi = row[4]
+                hi = row[4]
+                pending.append(row)
+                cost += _message_row_cost(row)
+                if len(pending) >= 512:
+                    connection.executemany(insert, pending)
+                    pending = []
+                if cost >= target_bytes:
+                    flush()
+        flush()
+    finally:
+        if connection is not None:
             connection.close()
     total = int(index.execute("SELECT count(*) FROM messages").fetchone()[0])
-    if sum(counts) != total:
+    if sum(records) != total:
         raise SchemaError("消息分片记录总数与全量索引不一致")
-    return counts
+    return {"records": records, "ranges": ranges}
 
 
 def validate_meta_index(meta: sqlite3.Connection, totals: dict[str, int]) -> dict[str, int]:
     """投影必须与全量索引计数逐一相等，且不得携带正文列。"""
     try:
-        if meta.execute("PRAGMA user_version").fetchone() != (1,):
+        if meta.execute("PRAGMA user_version").fetchone() != (2,):
             raise SchemaError("元数据投影版本无效")
         names = {row[0] for row in meta.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         if names != set(META_TABLES):
             raise SchemaError("元数据投影表集合无效")
-        if [row[1] for row in meta.execute("PRAGMA table_info(message_index)")] != [
-                "stable_id", "timestamp", "conversation_id", "sender_id"]:
-            raise SchemaError("元数据投影的消息窄表结构无效（不得含正文列）")
+        if tuple(row[1] for row in meta.execute("PRAGMA table_info(message_index)")) != MESSAGE_INDEX_COLUMNS:
+            raise SchemaError("元数据投影的消息窄表结构无效（不得含正文列或行标识）")
         counts = {table: int(meta.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
                   for table in META_TABLES}
         expected = {table: totals[table] for table in META_MIRRORED_TABLES}
@@ -533,6 +617,59 @@ def validate_meta_index(meta: sqlite3.Connection, totals: dict[str, int]) -> dic
         return counts
     except sqlite3.Error as exc:
         raise SchemaError("元数据投影校验失败") from exc
+
+
+def validate_article_shard(connection: sqlite3.Connection) -> int:
+    """文章分片必须是完整的 articles 表，且不得夹带其它表。"""
+    if connection.execute("PRAGMA user_version").fetchone() != (1,):
+        raise SchemaError("文章分片版本无效")
+    names = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+    if names != {"articles"}:
+        raise SchemaError("文章分片表集合无效")
+    if tuple(row[1] for row in connection.execute("PRAGMA table_info(articles)")) != ARTICLE_COLUMNS:
+        raise SchemaError("文章分片列结构无效")
+    if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise SchemaError("文章分片未通过 integrity_check")
+    return int(connection.execute("SELECT count(*) FROM articles").fetchone()[0])
+
+
+def build_article_shards(index: sqlite3.Connection, count: int, emit) -> list[int]:
+    """按 stable_id 哈希把文章切成 ``count`` 片；``emit(分片号, 内存连接)`` 负责落盘。
+
+    逐片构建：任一时刻只有一片驻留内存，构建峰值与单片相关，而不是把全部文章
+    同时摊成 K 份。
+    """
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        raise ValueError("文章分片数必须为正整数")
+    if any(row[2] for row in index.execute("PRAGMA database_list")):
+        raise PermissionProblem("源索引必须位于内存")
+    columns = ",".join(ARTICLE_COLUMNS)
+    insert = f"INSERT INTO articles VALUES ({','.join('?' for _ in ARTICLE_COLUMNS)})"
+    counts: list[int] = []
+    for shard in range(count):
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA secure_delete=ON")
+            connection.executescript(ARTICLE_SCHEMA)
+            cursor = index.execute(f"SELECT {columns} FROM articles")
+            while True:
+                batch = cursor.fetchmany(4096)
+                if not batch:
+                    break
+                rows = [row for row in batch if article_shard(row[0], count) == shard]
+                if rows:
+                    connection.executemany(insert, rows)
+            connection.commit()
+            counts.append(validate_article_shard(connection))
+            emit(shard, connection)
+        finally:
+            connection.close()
+    total = int(index.execute("SELECT count(*) FROM articles").fetchone()[0])
+    if sum(counts) != total:
+        raise SchemaError("文章分片记录总数与全量索引不一致")
+    return counts
 
 
 def merge_database(connection: sqlite3.Connection, source_path: str,

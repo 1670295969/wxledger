@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import json
 import sqlite3
 from pathlib import Path
@@ -12,7 +13,7 @@ from urllib.parse import quote
 
 from .errors import BudgetError, CursorError, NotFoundError
 from .models import Page
-from .parse import message_shard, message_shard_name
+from .parse import article_shard, article_shard_name, message_bucket, message_shard_name
 from .policy import check_private_file
 from .store import current_generation, open_generation, generation_reader
 from . import timewindow
@@ -37,6 +38,7 @@ def _connect(index_path: Path) -> sqlite3.Connection:
 META_SHARD = "meta"
 FULL_SHARD = "index"
 MESSAGES_SHARD = "messages"
+ARTICLES_SHARD = "articles"
 
 
 def _shard_path(generation_path: Path, shard: str) -> Path:
@@ -55,26 +57,62 @@ def _shard_path(generation_path: Path, shard: str) -> Path:
 
 
 def _shard_paths(generation_path: Path, manifest: dict[str, Any], shard: str,
-                 conversation_id: str | None = None) -> list[Path]:
+                 conversation_id: str | None = None,
+                 stable_id: str | None = None) -> list[Path]:
     """把逻辑分片解析成实际文件列表。
 
-    消息分片是按会话哈希切开的多个小库：按会话查询只解 1 片，跨会话/检索逐片解
-    再归并。任一分片缺失即整体回退全量索引（保持旧代可读）；但若分片存在却解密
-    失败，绝不静默换全量——那会掩盖篡改，也会把内存打回 2.5GB。
+    消息分片是按会话 id 连续切出的体积受控分片（v3）：每片带 ``[lo, hi]`` 边界，
+    按会话查询只需命中覆盖该 id 的 1 片（跨片会话命中连续几片），跨会话/检索逐片
+    解再归并。任一分片缺失即整体回退全量索引（保持旧代可读）；但若分片存在却解密
+    失败，绝不静默换全量——那会掩盖篡改，也会把内存打回 GB 级。
+
+    兼容旧布局：v2 的 ``bucket_shards``（会话哈希桶 + 桶内切块）与 v1 的固定哈希
+    片仍可路由，只是新代不会再产出。
+
+    文章分片按 stable_id 哈希切分：列表跨片归并，取正文按 stable_id 只解 1 片；
+    旧代没有文章分片时回退元数据投影（v1 投影里还带着文章表）。
     """
+    if shard == ARTICLES_SHARD:
+        spec = manifest.get("article_shards")
+        count = spec.get("count") if isinstance(spec, dict) else None
+        if not isinstance(count, int) or count < 1:
+            return [_shard_path(generation_path, META_SHARD)]
+        paths = [generation_path / article_shard_name(index) for index in range(count)]
+        if not all(path.is_file() for path in paths):
+            return [_shard_path(generation_path, META_SHARD)]
+        if stable_id is not None:
+            return [paths[article_shard(stable_id, count)]]
+        return paths
     if shard != MESSAGES_SHARD:
         return [_shard_path(generation_path, shard)]
     spec = manifest.get("message_shards")
     count = spec.get("count") if isinstance(spec, dict) else None
-    if not isinstance(count, int) or count < 2:
+    if not isinstance(count, int) or count < 1:
         return [generation_path / "index.sqlite.enc"]
     paths = [generation_path / message_shard_name(index) for index in range(count)]
     if not all(path.is_file() for path in paths):
         return [generation_path / "index.sqlite.enc"]
     if conversation_id is not None:
-        target = paths[message_shard(conversation_id, count)]
-        if target.is_file():
-            return [target]
+        ranges = spec.get("ranges")
+        if (isinstance(ranges, list) and len(ranges) == count
+                and all(isinstance(item, list) and len(item) == 2 for item in ranges)):
+            # v3 布局：每片记 [lo, hi]。分片数只有几十，线性扫边界比二分更不易错。
+            selected = [index for index, (low, high) in enumerate(ranges)
+                        if low <= conversation_id <= high]
+            if selected:
+                return [paths[index] for index in selected]
+        bucket_shards = spec.get("bucket_shards")
+        if isinstance(bucket_shards, list) and all(
+                isinstance(value, int) and not isinstance(value, bool) for value in bucket_shards):
+            # v2 布局：桶号由会话哈希确定，桶内分片是连续区间 [start, start+span)。
+            bucket = message_bucket(conversation_id, len(bucket_shards))
+            start = sum(bucket_shards[:bucket])
+            span = bucket_shards[bucket]
+            if span >= 1:
+                return paths[start:start + span]
+        else:
+            # v1 布局（无桶表）：一个桶一片。
+            return [paths[message_bucket(conversation_id, count)]]
     return paths
 
 
@@ -173,13 +211,24 @@ def _page_bytes(items: list[dict[str, Any]], generation: str, status: str, curso
     return len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
 
 
+def _sortable(value: Any) -> tuple[int, Any]:
+    """跨片归并的排序键：NULL 排最前（与 SQLite 默认 NULLS FIRST 一致），且不与数值混比。"""
+    return (0, 0) if value is None else (1, value)
+
+
 def _merge_rows(paths: list[Path], sql: str, params: list[Any], limit: int,
                 key_from_row, descending: bool) -> list[dict[str, Any]]:
     """逐片解密后归并，内存峰值只与单分片相关，不随全库增长。
 
     每片各取 ``limit+1`` 行足以覆盖全局前 ``limit+1``：某一片在全局前 N 名里
-    的占比不可能超过 N。行在连接关闭前转成 dict，避免跨连接持有 Row 对象。
+    的占比不可能超过 N。行在连接关闭前转成 dict，避免跨连接持有 Row 对象；
+    累积结果每轮立即裁剪回 ``limit+1``，否则 100+ 片 × 每片 21 行正文会把
+    峰值重新堆起来（实测差 40MB）。
     """
+    def sort_key(row):
+        return tuple(_sortable(value) for value in key_from_row(row))
+
+    keep = limit + 1
     collected: list[dict[str, Any]] = []
     for path in paths:
         connection = _connect(path)
@@ -187,8 +236,11 @@ def _merge_rows(paths: list[Path], sql: str, params: list[Any], limit: int,
             collected.extend(dict(row) for row in connection.execute(sql, params))
         finally:
             connection.close()
-    collected.sort(key=key_from_row, reverse=descending)
-    return collected[: limit + 1]
+        if len(collected) > keep:
+            collected = heapq.nlargest(keep, collected, key=sort_key) if descending \
+                else heapq.nsmallest(keep, collected, key=sort_key)
+    collected.sort(key=sort_key, reverse=descending)
+    return collected[:keep]
 
 
 @generation_reader
@@ -416,7 +468,8 @@ def list_articles(
         "FROM articles" + where + " ORDER BY published_at, stable_id LIMIT ?"
     )
     return _page(store_dir, account_id, "articles", filters, cursor, limit, sql, window_params,
-                 lambda row: [row["published_at"], row["stable_id"]], lambda row: dict(row), max_page_bytes)
+                 lambda row: [row["published_at"], row["stable_id"]], lambda row: dict(row),
+                 max_page_bytes, shard=ARTICLES_SHARD)
 
 
 FAVORITE_FIELDS = ("stable_id", "account_id", "generation", "source", "local_id", "kind",
@@ -528,6 +581,33 @@ def search_favorites(
     )
 
 
+def _article_counts(paths: list[Path], start, end) -> tuple[int, int, int, int]:
+    """跨文章分片聚合计数：count 求和、公众号去重取并集。
+
+    文章表里混着系统通知（notifymessage）、群聊转发、openim 等条目，它们的会话 id
+    不是 gh_ 开头；公众号口径只认 gh_ 前缀，其余单列计数。
+    """
+    window, params = timewindow.conditions("published_at", start, end)
+    official_where = " WHERE " + " AND ".join([*window, "account_name LIKE 'gh_%'"])
+    other_where = " WHERE " + " AND ".join([*window, "account_name NOT LIKE 'gh_%'"])
+    count, excluded, total = 0, 0, 0
+    accounts: set[str] = set()
+    for path in paths:
+        connection = _connect(path)
+        try:
+            count += int(connection.execute(
+                "SELECT count(*) FROM articles" + official_where, params).fetchone()[0])
+            accounts.update(name for (name,) in connection.execute(
+                "SELECT DISTINCT account_name FROM articles" + official_where, params))
+            excluded += int(connection.execute(
+                "SELECT count(*) FROM articles" + other_where, params).fetchone()[0])
+            total += int(connection.execute(
+                "SELECT count(*) FROM articles WHERE account_name LIKE 'gh_%'").fetchone()[0])
+        finally:
+            connection.close()
+    return count, len(accounts), excluded, total
+
+
 @generation_reader
 def summarize(
     store_dir: Path,
@@ -557,18 +637,6 @@ def summarize(
             f"SELECT count(*), count(DISTINCT conversation_id), count(DISTINCT sender_id) FROM {message_table}"
             + message_where, message_params
         ).fetchone()
-        article_clauses, article_params = timewindow.conditions("published_at", start, end)
-        # 文章表里混着系统通知（notifymessage）、群聊转发、openim 等条目，
-        # 它们的会话 id 不是 gh_ 开头；公众号口径只认 gh_ 前缀，其余单列计数。
-        official_clauses = article_clauses + ["account_name LIKE 'gh_%'"]
-        other_clauses = article_clauses + ["account_name NOT LIKE 'gh_%'"]
-        articles = connection.execute(
-            "SELECT count(*), count(DISTINCT account_name) FROM articles WHERE "
-            + " AND ".join(official_clauses), article_params
-        ).fetchone()
-        excluded = connection.execute(
-            "SELECT count(*) FROM articles WHERE " + " AND ".join(other_clauses), article_params
-        ).fetchone()[0]
         session_clauses, session_params = timewindow.conditions("last_timestamp", start, end)
         session_where = (" WHERE " + " AND ".join(session_clauses)) if session_clauses else ""
         sessions = connection.execute(
@@ -579,14 +647,16 @@ def summarize(
         favorites = connection.execute(
             "SELECT count(*), count(DISTINCT kind) FROM favorites" + favorite_where, favorite_params
         ).fetchone()
-        totals = connection.execute(
+        meta_totals = connection.execute(
             f"SELECT (SELECT count(*) FROM {message_table}),"
-            " (SELECT count(*) FROM articles WHERE account_name LIKE 'gh_%'),"
             " (SELECT count(*) FROM sessions),"
             " (SELECT count(*) FROM favorites)"
         ).fetchone()
     finally:
         connection.close()
+    # 文章独立分片：逐片统计后聚合（count 求和、公众号取并集），峰值只与单片相关。
+    articles, article_accounts, excluded, article_total = _article_counts(
+        _shard_paths(path, manifest, ARTICLES_SHARD), start, end)
     result: dict[str, Any] = {
         "window": {
             "since": start,
@@ -595,12 +665,12 @@ def summarize(
             "until_iso": timewindow.iso(end),
         },
         "messages": {"count": int(messages[0]), "conversations": int(messages[1]), "senders": int(messages[2])},
-        "articles": {"count": int(articles[0]), "accounts": int(articles[1]),
-                     "excluded_non_official": int(excluded)},
+        "articles": {"count": articles, "accounts": article_accounts,
+                     "excluded_non_official": excluded},
         "sessions": {"active_in_window": int(sessions[0])},
         "favorites": {"count": int(favorites[0]), "kinds": int(favorites[1])},
-        "indexed_totals": {"messages": int(totals[0]), "articles": int(totals[1]),
-                           "sessions": int(totals[2]), "favorites": int(totals[3])},
+        "indexed_totals": {"messages": int(meta_totals[0]), "articles": article_total,
+                           "sessions": int(meta_totals[1]), "favorites": int(meta_totals[2])},
         "time_fields": {"messages": "timestamp", "articles": "published_at",
                         "sessions": "last_timestamp", "favorites": "saved_at"},
         "scope": "indexed_only",
@@ -620,7 +690,7 @@ def get_article(store_dir: Path, account_id: str, stable_id: str, *,
             or type(max_content_bytes) is not int or not 1 <= max_content_bytes <= MAX_PAGE_BYTES):
         raise BudgetError("文章响应预算无效")
     generation, path, manifest = current_generation(store_dir, account_id)
-    connection = _connect(_shard_path(path, META_SHARD))
+    connection = _connect(_shard_paths(path, manifest, ARTICLES_SHARD, stable_id=stable_id)[0])
     fields = ("stable_id", "account_id", "generation", "source", "title", "account_name", "published_at", "url")
     text_fields = tuple(field for field in fields if field != "published_at")
     try:

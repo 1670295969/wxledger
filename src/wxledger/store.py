@@ -292,13 +292,15 @@ def _load_json(path: Path, max_bytes: int) -> dict[str, Any]:
 
 
 _GENERATION_FILES = frozenset({"index.sqlite.enc", "meta.sqlite.enc", "manifest.json.enc"})
-# 消息正文分片属派生投影，数量随配置变化，因此按命名规则识别而不是列白名单。
+# 分片属派生投影，数量随配置变化，因此按命名规则识别而不是列白名单。
 _MESSAGE_SHARD_FILE = re.compile(r"messages-\d{3,}\.sqlite\.enc\Z")
+_ARTICLE_SHARD_FILE = re.compile(r"articles-\d{3,}\.sqlite\.enc\Z")
 
 
 def is_generation_file(name: str) -> bool:
     """代目录里允许出现的普通文件；其它内容一律视为异常，绝不递归删除。"""
-    return name in _GENERATION_FILES or bool(_MESSAGE_SHARD_FILE.match(name))
+    return (name in _GENERATION_FILES or bool(_MESSAGE_SHARD_FILE.match(name))
+            or bool(_ARTICLE_SHARD_FILE.match(name)))
 
 
 def _check_index(directory: Path) -> None:
@@ -320,13 +322,19 @@ def _file_version(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _read_index(source: Path, output=None, *, max_bytes=None) -> str:
+def _read_index(source: Path, output=None, *, max_bytes=None, digest=True,
+                chunk_bytes=1024 * 1024) -> str:
+    """有界读取私有密文；``digest=False`` 时跳过整文件 SHA-256（仅查询路径用）。
+
+    查询路径不需要摘要：AEAD 已经逐字节认证过，再算一遍 1GB 的 SHA-256 只会
+    让每个分片多花几十毫秒（100+ 分片累计数秒）。写入/校验路径仍走默认摘要。
+    """
     source = check_private_file(source)
     before = source.stat()
     if max_bytes is not None and before.st_size > max_bytes:
         raise SnapshotError("加密对象超过读取预算")
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    hasher = hashlib.sha256()
+    hasher = hashlib.sha256() if digest else None
     try:
         input_file = os.fdopen(fd, "rb")
     except BaseException:
@@ -339,18 +347,19 @@ def _read_index(source: Path, output=None, *, max_bytes=None) -> str:
             raise SnapshotError("读取前旧代索引发生变化")
         remaining = before.st_size
         while remaining:
-            block = input_file.read(min(1024 * 1024, remaining))
+            block = input_file.read(min(chunk_bytes, remaining))
             if not block:
                 raise SnapshotError("读取期间索引截断")
             remaining -= len(block)
-            hasher.update(block)
+            if hasher is not None:
+                hasher.update(block)
             if output is not None:
                 output.write(block)
         if input_file.read(1) or _file_version(before) != _file_version(os.fstat(input_file.fileno())):
             raise SnapshotError("读取期间旧代索引发生变化")
     if _file_version(before) != _file_version(check_private_file(source).stat()):
         raise SnapshotError("读取后旧代索引路径发生变化")
-    return hasher.hexdigest()
+    return hasher.hexdigest() if hasher is not None else ""
 
 
 def index_digest(source: Path) -> str:

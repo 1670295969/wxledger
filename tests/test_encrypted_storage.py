@@ -191,17 +191,29 @@ class EncryptedStorageTests(unittest.TestCase):
         meta = encrypted_connection(meta_path)
         index = encrypted_connection(generation / "index.sqlite.enc")
         try:
-            self.assertEqual(meta.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(meta.execute("PRAGMA user_version").fetchone(), (2,))
             names = {row[0] for row in meta.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-            self.assertEqual(names, {"contacts", "sessions", "articles", "favorites", "message_index"})
+            # v2：文章已移出到独立分片，消息窄表只留计数需要的三列。
+            self.assertEqual(names, {"contacts", "sessions", "favorites", "message_index"})
             self.assertEqual([row[1] for row in meta.execute("PRAGMA table_info(message_index)")],
-                             ["stable_id", "timestamp", "conversation_id", "sender_id"])
-            for table in ("contacts", "sessions", "articles", "favorites"):
+                             ["timestamp", "conversation_id", "sender_id"])
+            for table in ("contacts", "sessions", "favorites"):
                 self.assertEqual(meta.execute(f"SELECT count(*) FROM {table}").fetchone()[0],
                                  index.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
             self.assertEqual(meta.execute("SELECT count(*) FROM message_index").fetchone()[0],
                              index.execute("SELECT count(*) FROM messages").fetchone()[0])
+            article_total = index.execute("SELECT count(*) FROM articles").fetchone()[0]
+            shards = sorted(generation.glob("articles-*.sqlite.enc"))
+            self.assertEqual(len(shards), self.config.article_shards)
+            shard_total = 0
+            for shard_path in shards:
+                shard = encrypted_connection(shard_path)
+                try:
+                    shard_total += shard.execute("SELECT count(*) FROM articles").fetchone()[0]
+                finally:
+                    shard.close()
+            self.assertEqual(shard_total, article_total)
             # 消息正文绝不能进小库：任何列都不得等于全量消息 content。
             body = index.execute("SELECT content FROM messages LIMIT 1").fetchone()[0]
             columns = [row[1] for row in meta.execute("PRAGMA table_info(message_index)")]
@@ -240,7 +252,7 @@ class EncryptedStorageTests(unittest.TestCase):
         meta_path.write_bytes(corrupted)
         try:
             with self.assertRaises((DecryptError, SnapshotError)):
-                self.service.articles()
+                self.service.contacts()
             with self.assertRaises((DecryptError, SnapshotError)):
                 self.service.stats()
             self.assertEqual(meta_path.read_bytes(), corrupted)
@@ -255,8 +267,16 @@ class EncryptedStorageTests(unittest.TestCase):
         with self.service.security.activate():
             _, path, manifest = current_generation(self.config.store_dir, self.account)
         spec = manifest["message_shards"]
-        self.assertEqual(spec["count"], self.config.message_shards)
+        # v3 布局：按会话顺序切出的体积受控分片，每片带 [lo, hi] 会话边界。
+        self.assertEqual(len(spec["ranges"]), spec["count"])
+        self.assertEqual(spec["target_bytes"], self.config.message_shard_bytes)
+        self.assertEqual(spec["ranges"], sorted(spec["ranges"]))
+        self.assertGreaterEqual(spec["count"], 1)
         self.assertEqual(sum(spec["records"]), manifest["coverage"]["records"]["messages"])
+        for index in range(spec["count"]):
+            # 切块按目标体积封片，允许跨过一个记录，但不得出现数量级尖峰。
+            self.assertLessEqual(spec["bytes"][f"messages-{index:03d}.sqlite.enc"],
+                                 2 * self.config.message_shard_bytes)
         index = encrypted_connection(path / "index.sqlite.enc")
         try:
             expected = [tuple(row) for row in index.execute(
@@ -320,19 +340,65 @@ class EncryptedStorageTests(unittest.TestCase):
         finally:
             shard.write_bytes(original)
 
-    def test_message_shard_count_change_forces_rebuild(self):
-        """分片数是布局身份的一部分：改配置必须全量重建，否则会读到旧分片数。"""
+    def test_message_shard_layout_change_forces_rebuild(self):
+        """目标体积与开关都是布局身份：改配置必须全量重建，否则会读到旧布局。"""
+        self._seed_messages(60)
         self.service.refresh()
         with self.service.security.activate():
             first = current_generation(self.config.store_dir, self.account)[1]
-        fewer = synthetic_service(replace(self.config, message_shards=4))
-        result = fewer.refresh()
-        self.assertEqual(result["sync"]["strategy"], "full")
-        with fewer.security.activate():
-            second = current_generation(self.config.store_dir, self.account)[1]
+        # 目标体积变化：必须重建。
+        smaller = synthetic_service(replace(self.config, message_shard_bytes=512 * 1024))
+        self.assertEqual(smaller.refresh()["sync"]["strategy"], "full")
+        with smaller.security.activate():
+            second, second_manifest = current_generation(self.config.store_dir, self.account)[1:]
         self.assertNotEqual(first, second)
-        self.assertEqual(len(list(second.glob("messages-*.sqlite.enc"))), 4)
-        self.assertEqual(fewer.messages(limit=5)["items"][0]["content"], self.markers[1])
+        spec = second_manifest["message_shards"]
+        self.assertEqual(len(list(second.glob("messages-*.sqlite.enc"))), spec["count"])
+        self.assertEqual(smaller.messages(limit=5)["items"][0]["content"], self.markers[1])
+        # 关闭分片（0/1）：必须重建，并回退整库解密，结果仍一致。
+        off = synthetic_service(replace(self.config, message_shards=1))
+        self.assertEqual(off.refresh()["sync"]["strategy"], "full")
+        with off.security.activate():
+            third, third_manifest = current_generation(self.config.store_dir, self.account)[1:]
+        self.assertNotIn("message_shards", third_manifest)
+        self.assertEqual(list(third.glob("messages-*.sqlite.enc")), [])
+        self.assertEqual(off.messages(limit=5)["items"][0]["content"], self.markers[1])
+
+    def test_small_target_bytes_splits_one_conversation_into_several_shards(self):
+        """超大会话必须被切成多片，且按会话查询仍与全量索引完全一致。"""
+        self._seed_messages(4000, conversations=1)
+        service = synthetic_service(replace(self.config, message_shards=4,
+                                            message_shard_bytes=256 * 1024))
+        service.refresh()
+        with service.security.activate():
+            path, manifest = current_generation(self.config.store_dir, self.account)[1:]
+        spec = manifest["message_shards"]
+        self.assertGreater(spec["count"], 1)
+        # 同一个会话 id 必须跨多片出现（被体积切块切开）。
+        ids = [item[0] for item in spec["ranges"]]
+        self.assertGreater(len(ids), len(set(ids)))
+        from wxledger import query as query_module
+        real = query_module._connect
+        seen: list[str] = []
+
+        def spy(index_path):
+            seen.append(Path(index_path).name)
+            return real(index_path)
+
+        index = encrypted_connection(path / "index.sqlite.enc")
+        try:
+            expected = [tuple(row) for row in index.execute(
+                "SELECT stable_id, conversation_id, content FROM messages "
+                "ORDER BY timestamp DESC, stable_id DESC")]
+        finally:
+            index.close()
+        with mock.patch.object(query_module, "_connect", side_effect=spy):
+            page = service.messages(conversation_id="conv0", limit=200, order="desc")
+        self.assertTrue(seen)
+        self.assertTrue(all(name.startswith("messages-") for name in seen))
+        self.assertEqual([(item["stable_id"], item["conversation_id"], item["content"])
+                          for item in page["items"]],
+                         [row for row in expected if row[1] == "conv0"][:200])
 
     def test_index_and_manifest_corruption_never_return_partial_data_or_rebuild(self):
         result = self.service.refresh()
@@ -342,7 +408,8 @@ class EncryptedStorageTests(unittest.TestCase):
         # 查询，消息分片影响消息/检索，全量索引只被 refresh 的增量复用校验读取。
         cases = (
             (manifest, self.service.messages),
-            (generation / "meta.sqlite.enc", self.service.articles),
+            (generation / "meta.sqlite.enc", self.service.contacts),
+            (generation / "articles-000.sqlite.enc", self.service.articles),
             (generation / "messages-000.sqlite.enc", self.service.messages),
             (generation / "index.sqlite.enc", self.service.refresh),
         )
@@ -368,7 +435,7 @@ class EncryptedStorageTests(unittest.TestCase):
         # test_index_and_manifest_corruption_never_return_partial_data_or_rebuild）。
         pairs = (
             (first / "manifest.json.enc", second / "manifest.json.enc", second_service.messages),
-            (first / "meta.sqlite.enc", second / "meta.sqlite.enc", second_service.articles),
+            (first / "meta.sqlite.enc", second / "meta.sqlite.enc", second_service.contacts),
             (first / "messages-000.sqlite.enc", second / "messages-000.sqlite.enc",
              second_service.messages),
         )
