@@ -184,8 +184,9 @@ class WxLocalService:
             "index_sharding": {
                 "files": {"index.sqlite.enc": "全量规范化索引（唯一事实来源）",
                           "meta.sqlite.enc": "派生元数据投影：联系人/会话/收藏 + 消息计数窄表，不含消息正文与文章",
-                          "messages-NNN.sqlite.enc": (f"派生消息正文分片：{self.config.message_shards} 个会话哈希桶，"
-                                                      f"桶内按 {self.config.message_shard_bytes} 字节目标切块（0/1 表示关闭）"),
+                          "messages-NNN.sqlite.enc": (f"派生消息正文分片：按会话 id 连续切片，单片约 "
+                                                      f"{self.config.message_shard_bytes} 字节，每片记 [lo,hi] 会话边界"
+                                                      f"（message_shards 0/1 关闭）"),
                           "articles-NNN.sqlite.enc": f"派生文章分片：按 stable_id 哈希切成 {self.config.article_shards} 片"},
                 "why": ("整文件 AEAD 没有随机访问，一个密文必须整体解密，峰值 ≈ 2×单文件体积；"
                         "因此把大表切成受体积约束的小片，峰值与全库体积解耦"),
