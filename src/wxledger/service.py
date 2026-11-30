@@ -356,11 +356,19 @@ class WxLocalService:
                 "live": "unsupported, refused",
                 "wal": "plain SQLite committed WAL replay stays in memory; encrypted SQLCipher main/WAL stage only ciphertext and use authenticated read-only connection",
                 "frozen_ingest": {
-                    "status": "implemented_linux_verified_on_real_4x_files_with_synthetic_source_writes",
+                    "status": "implemented_linux_verified_on_live_wechat_4x_writes",
                     "cli": "refresh --snapshot / watch --snapshot",
                     "consistency": "two full source scans with per-file SHA-256 and stat versions; "
                                    "inconsistent batch discarded, bounded retries, fail-closed",
-                    "real_wechat_writing": "unverified",
+                    "real_wechat_writing": (
+                        "verified 2026-11-30: WeChat 4.1 running with WAL mtimes advancing; "
+                        "refresh --snapshot exit 0 published generation 20261130T111320Z-c4e15ab79001 "
+                        "(incremental: 17 dbs reused, 4 reparsed, +54 inserted / +22 updated), "
+                        "frozen 54 files / 670MiB / 6.14s / attempts 1. Direct refresh under the same "
+                        "writing condition failed twice with exit 6 (source changed during refresh). "
+                        "Writes are intermittent: an 8s sample can also be fully quiet, so direct "
+                        "refresh is unreliable rather than always failing."
+                    ),
                 },
             },
             "automatic_key_capture": {
